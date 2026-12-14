@@ -49,20 +49,46 @@ def clone_repo(url: str, dest: Path, settings: Settings, depth: int = 50) -> Pat
     if not _REPO_RE.match(url):
         raise IngestError(f"Refusing unusual repository URL: {url!r}")
     dest.mkdir(parents=True, exist_ok=True)
-    cmd = ["git", "-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never",
-           "-c", "core.symlinks=false"]
-    if settings.github_token and urlparse(url).hostname == "github.com":
-        basic = base64.b64encode(f"x-access-token:{settings.github_token}".encode()).decode()
-        cmd += ["-c", f"http.extraHeader=Authorization: Basic {basic}"]
-    cmd += ["clone", "--depth", str(depth), "--no-tags", "--single-branch", url, str(dest / "src")]
+    base = ["git", "-c", "protocol.file.allow=never", "-c", "protocol.ext.allow=never",
+            "-c", "core.symlinks=false"]
+    clone_args = ["clone", "--depth", str(depth), "--no-tags", "--single-branch", url, str(dest / "src")]
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=600, env=env)
+    token = (settings.github_token or "").strip().strip('"').strip("'")
+    use_token = bool(token) and urlparse(url).hostname == "github.com"
+
+    def _clone(with_token: bool):
+        cmd = list(base)
+        if with_token:
+            basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+            cmd += ["-c", f"http.extraHeader=Authorization: Basic {basic}"]
+        return subprocess.run(cmd + clone_args, capture_output=True, text=True, timeout=600, env=env)
+
+    r = _clone(use_token)
+    # A bad/expired/over-scoped token makes GitHub reject even a PUBLIC repo (401 -> git asks
+    # for a username -> prompts disabled). Don't let that block public scans: retry anonymously.
+    if r.returncode != 0 and use_token and _is_auth_error(r.stderr):
+        shutil.rmtree(dest / "src", ignore_errors=True)  # clear any partial checkout
+        r2 = _clone(with_token=False)
+        if r2.returncode == 0:
+            return dest / "src"
     if r.returncode != 0:
         msg = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "unknown error"
-        if settings.github_token:
-            msg = msg.replace(settings.github_token, "***")
+        if token:
+            msg = msg.replace(token, "***")
+        if _is_auth_error(r.stderr):
+            raise IngestError(
+                "git clone failed (authentication). If the repo is PUBLIC, leave GITHUB_TOKEN empty in .env; "
+                "if PRIVATE, set a VALID GITHUB_TOKEN (a GitHub PAT with 'repo'/Contents:read scope, no quotes "
+                f"or spaces) and restart the containers. Details: {msg}")
         raise IngestError(f"git clone failed: {msg}. If the repo is private, set GITHUB_TOKEN in .env.")
     return dest / "src"
+
+
+def _is_auth_error(stderr: str) -> bool:
+    s = (stderr or "").lower()
+    return any(k in s for k in ("could not read username", "terminal prompts disabled",
+                                "authentication failed", "invalid username or password",
+                                "http 401", "403", "could not read password"))
 
 
 def safe_extract_zip(zip_path: Path, dest: Path, max_total_mb: int = 2000, max_files: int = 200_000) -> Path:

@@ -1,0 +1,15 @@
+{
+  "name": "VulnScan (dev)",
+  "dockerComposeFile": ["../docker-compose.yml", "../docker-compose.dev.yml"],
+  "service": "api",
+  "workspaceFolder": "/app",
+  "runServices": ["api", "worker", "postgres", "redis", "zap", "ollama"],
+  "shutdownAction": "none",
+  "customizations": {
+    "vscode": {
+      "extensions": ["ms-python.python", "ms-python.vscode-pylance", "charliermarsh.ruff", "redhat.vscode-yaml"],
+      "settings": { "python.defaultInterpreterPath": "/usr/local/bin/python" }
+    }
+  },
+  "forwardPorts": [8000]
+}

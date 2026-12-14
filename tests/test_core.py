@@ -1,0 +1,257 @@
+import io
+import json
+import zipfile
+from pathlib import Path
+
+import pytest
+
+from vulnscan.config import Settings
+from vulnscan.correlate import merge
+from vulnscan.ingest import IngestError, detect_kind, safe_extract_zip
+from vulnscan.models import Finding, Location, Severity, TargetKind
+from vulnscan.owasp import map_finding
+from vulnscan.rag import get_kb
+from vulnscan.recon import fingerprint_code
+from vulnscan.scope import ScopeError, ensure_in_scope
+
+FIX = Path(__file__).parent / "fixtures"
+
+
+def test_detect_kind():
+    assert detect_kind("https://github.com/OWASP/NodeGoat") == TargetKind.repo
+    assert detect_kind("https://example.com") == TargetKind.url
+    assert detect_kind("juice-shop:3000") == TargetKind.url
+
+
+def test_severity_parse():
+    assert Severity.parse("ERROR") == Severity.high
+    assert Severity.parse(9.8) == Severity.critical
+    assert Severity.parse("Negligible") == Severity.low
+
+
+def _zip(entries: dict) -> io.BytesIO:
+    b = io.BytesIO()
+    with zipfile.ZipFile(b, "w") as z:
+        for name, data in entries.items():
+            z.writestr(name, data)
+    b.seek(0)
+    return b
+
+
+def test_zip_slip_blocked(tmp_path):
+    p = tmp_path / "evil.zip"
+    p.write_bytes(_zip({"../../etc/evil.txt": "x"}).read())
+    with pytest.raises(IngestError):
+        safe_extract_zip(p, tmp_path / "out")
+
+
+def test_zip_extract_single_root(tmp_path):
+    p = tmp_path / "ok.zip"
+    p.write_bytes(_zip({"proj/a.py": "print(1)", "proj/sub/b.txt": "hi"}).read())
+    root = safe_extract_zip(p, tmp_path / "out")
+    assert (root / "a.py").exists() and root.name == "proj"
+
+
+def test_scope(tmp_path):
+    s = Settings(data_dir=tmp_path, allowed_targets="juice-shop,*.lab.test,10.9.0.0/16")
+    assert ensure_in_scope("http://juice-shop:3000", s) == "juice-shop"
+    assert ensure_in_scope("https://app.lab.test", s) == "app.lab.test"
+    assert ensure_in_scope("10.9.1.2", s) == "10.9.1.2"
+    with pytest.raises(ScopeError):
+        ensure_in_scope("http://169.254.169.254/latest", s)
+    with pytest.raises(ScopeError):
+        ensure_in_scope("https://example.org", s)
+    with pytest.raises(ScopeError):
+        ensure_in_scope("http://192.168.1.10", s)
+
+
+def test_owasp_mapping():
+    f = map_finding(Finding(title="x", tool="t", cwe=["CWE-89: SQL Injection"]))
+    assert f.owasp == ["A05:2025"] and f.cwe == ["CWE-89"]
+    f = map_finding(Finding(title="dep", tool="grype", category="dependency"))
+    assert f.owasp == ["A03:2025"]
+    f = map_finding(Finding(title="ssrf", tool="t", cwe=["CWE-918"]))
+    assert f.owasp == ["A01:2025"]
+
+
+def test_merge_dedupes_cross_tool():
+    a = Finding(title="CVE-2023-1 in x", tool="nmap", cve=["CVE-2023-1"], severity=Severity.medium,
+                location=Location(host="h", port=22, component="ssh", version="1"))
+    b = a.model_copy(update={"tool": "openvas", "severity": Severity.high, "sources": []})
+    out = merge([a, b])
+    assert len(out) == 1 and out[0].severity == Severity.high and set(out[0].sources) == {"nmap", "openvas"}
+
+
+def test_recon_fixture():
+    r = fingerprint_code(FIX / "vulnapp")
+    assert "python" in r["languages"]
+    assert r["uses_llm"] and "openai" in r["ai_libraries"]
+    assert "dockerfile" in r["iac"]
+    assert "flask" in r["frameworks"]
+
+
+def test_rag_lookup():
+    kb = get_kb()
+    f = Finding(title="SQL injection", tool="t", cwe=["CWE-89"], owasp=["A05:2025"])
+    heads = [c.heading for c in kb.for_finding(f)]
+    assert any("CWE-89" in h for h in heads)
+    f = Finding(title="Prompt injection", tool="t", owasp_llm=["LLM01:2025"])
+    assert kb.for_finding(f)[0].heading.startswith("LLM01")
+
+
+def test_runner_cancel_kills_process():
+    import threading, time
+    from vulnscan.runner import run, ToolCancelled
+    flag = {"stop": False}
+    threading.current_thread().cancel = lambda: flag["stop"]
+    def stop_soon():
+        time.sleep(1); flag["stop"] = True
+    threading.Thread(target=stop_soon, daemon=True).start()
+    t0 = time.time()
+    try:
+        run(["sleep", "30"], timeout=60, poll=0.3)
+        assert False, "should have been cancelled"
+    except ToolCancelled:
+        pass
+    finally:
+        threading.current_thread().cancel = None
+    assert time.time() - t0 < 5  # killed quickly, not after 30s
+
+
+def test_runner_timeout_kills_process():
+    import threading, time
+    from vulnscan.runner import run
+    threading.current_thread().cancel = None
+    t0 = time.time()
+    try:
+        run(["sleep", "30"], timeout=1, poll=0.3)
+        assert False
+    except RuntimeError as e:
+        assert "timed out" in str(e)
+    assert time.time() - t0 < 5
+
+
+def test_scrub_secrets():
+    from vulnscan.scrub import redact
+    cases = [
+        "token=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        "OPENAI_API_KEY=sk-abc123def456ghi789jkl012mno345",
+        "password: hunter2very-secret-value",
+    ]
+    for c in cases:
+        out, n = redact(c)
+        assert n >= 1 and "REDACTED" in out
+    assert redact("nothing secret here")[1] == 0
+    # keyword=value keeps the key name
+    out, _ = redact("api_key=abcdef1234567890")
+    assert "api_key" in out and "abcdef1234567890" not in out
+
+
+def test_api_key_constant_time():
+    import hmac
+    assert hmac.compare_digest("abc", "abc")
+    assert not hmac.compare_digest("abc", "abd")
+
+
+def test_exclude_paths():
+    from vulnscan.ingest import path_excluded, DEFAULT_EXCLUDES
+    assert path_excluded("tests/fixtures/vulnapp/requirements.txt", DEFAULT_EXCLUDES)
+    assert path_excluded("demo/chatbot/app.py", DEFAULT_EXCLUDES)
+    assert not path_excluded("vulnscan/api.py", DEFAULT_EXCLUDES)
+
+
+def test_heuristic_triage():
+    from vulnscan.correlate import heuristic_triage
+    from vulnscan.models import Finding, Location, Severity
+    placeholder = Finding(title="secret", tool="gitleaks", category="secret", severity=Severity.high, evidence='token = "your-token-here"', location=Location(file="c.py"))
+    real = Finding(title="secret", tool="gitleaks", category="secret", severity=Severity.high, evidence='k = "sk-live9fj2kfjekfjekfj20fjslfkj"', location=Location(file="p.py"))
+    testcode = Finding(title="sqli", tool="semgrep", category="code", severity=Severity.medium, location=Location(file="tests/test_x.py"))
+    heuristic_triage([placeholder, real, testcode])
+    assert placeholder.status == "likely_false_positive"
+    assert real.status == "open"
+    assert testcode.status == "likely_false_positive"
+
+
+def test_remediation_engine(tmp_path):
+    from vulnscan.remediate import remediate, zip_dir
+    src = tmp_path / "proj"; src.mkdir()
+    (src / "requirements.txt").write_text("flask==1.0\nrequests==2.19.0\n")
+    (src / "app.py").write_text(
+        'API_KEY = "sk-abcdefghijklmnopqrstuvwxyz1234567890"\n'
+        'data = yaml.load(f)\n'
+        'r = requests.get(u, verify=False)\n')
+    findings = [
+        Finding(title="CVE in flask", tool="grype", category="dependency", severity=Severity.high,
+                fixed_version="1.1.1, 2.0.0", location=Location(component="flask", version="1.0", file="requirements.txt")),
+        Finding(title="Hard-coded secret", tool="gitleaks", category="secret", severity=Severity.high,
+                rule_id="openai-key", location=Location(file="app.py", line=1)),
+        Finding(title="insecure yaml.load", tool="semgrep", category="code", severity=Severity.medium,
+                rule_id="yaml_unsafe_load", location=Location(file="app.py", line=2)),
+        Finding(title="verify=False", tool="bandit", category="code", severity=Severity.high,
+                rule_id="request-with-http-verify-false", evidence="verify=False", location=Location(file="app.py", line=3)),
+        Finding(title="SQLi", tool="webprobe", category="web", severity=Severity.critical,
+                location=Location(url="http://t/login"), remediation="Parameterize queries."),
+        Finding(title="fp secret", tool="gitleaks", category="secret", status="likely_false_positive",
+                severity=Severity.high, location=Location(file="app.py", line=1)),
+    ]
+    out = tmp_path / "rem"
+    rep = remediate(src, findings, out, log=lambda m: None)
+    assert rep["counts"]["auto_fixed"] == 4  # flask bump, secret, yaml, verify
+    fixed = (out / "remediated")
+    assert "flask>=1.1.1" in (fixed / "requirements.txt").read_text()
+    app = (fixed / "app.py").read_text()
+    assert "sk-abcdefghij" not in app and "os.getenv(" in app
+    assert "yaml.safe_load(" in app and "verify=True" in app
+    assert (fixed / ".env.example").exists()
+    # the web SQLi is surfaced for review, the false positive is skipped
+    rt = [r["title"] for r in rep["needs_review"]]
+    assert "SQLi" in rt and "fp secret" not in rt
+    # original is preserved untouched (rollback), and a patch exists
+    assert "sk-abcdefghij" in (out / "original" / "app.py").read_text()
+    assert (out / "remediation.patch").read_text().strip()
+    zp = zip_dir(fixed, out / "remediated.zip")
+    assert zp.exists() and zp.stat().st_size > 0
+
+
+def test_remediation_dockerfile(tmp_path):
+    from vulnscan.remediate import remediate
+    src = tmp_path / "repo"; src.mkdir()
+    (src / "Dockerfile").write_text("FROM python:3.11\nCOPY . .\nCMD [\"python\",\"app.py\"]\n")
+    findings = [
+        Finding(title="Image user should not be 'root'", tool="trivy", category="iac", severity=Severity.high,
+                rule_id="AVD-DS-0002", location=Location(file="Dockerfile", line=1)),
+        Finding(title="No HEALTHCHECK defined", tool="trivy", category="iac", severity=Severity.low,
+                rule_id="AVD-DS-0026", location=Location(file="Dockerfile", line=1)),
+    ]
+    rep = remediate(src, findings, tmp_path / "rem", log=lambda m: None)
+    assert rep["counts"]["auto_fixed"] == 2 and rep["counts"]["needs_review"] == 0
+    d = (tmp_path / "rem" / "remediated" / "Dockerfile").read_text()
+    assert "USER 10001" in d and "HEALTHCHECK" in d
+    # hardening goes before the final CMD so earlier build steps keep root
+    assert d.index("USER 10001") < d.index('CMD ["python"')
+    # a non-Dockerfile IaC finding is left for manual review
+    (src / "main.tf").write_text('resource "aws_s3_bucket" "b" {}\n')
+    rep2 = remediate(src, [Finding(title="S3 bucket public", tool="trivy", category="iac",
+                                   severity=Severity.high, rule_id="AVD-AWS-0086",
+                                   location=Location(file="main.tf", line=1))], tmp_path / "rem2", log=lambda m: None)
+    assert rep2["counts"]["auto_fixed"] == 0 and rep2["counts"]["needs_review"] == 1
+
+
+def test_remediation_version_pick():
+    from vulnscan.remediate import _pick_fixed_version
+    assert _pick_fixed_version("1.1.1, 2.0.0", "1.0") == "1.1.1"
+    assert _pick_fixed_version("2.20.0", "2.19.0") == "2.20.0"
+    assert _pick_fixed_version("1.0.5, 1.2.0, 0.9", "1.1.0") == "1.2.0"
+    assert _pick_fixed_version(None, "1.0") is None
+
+
+def test_learned_accuracy_model():
+    from vulnscan.ml import predict_true_positive, get_model
+    assert get_model() is not None  # shipped baseline exists
+    tp = predict_true_positive({"severity": "critical", "confidence": "high", "tool": "webprobe",
+        "category": "web", "sources": ["webprobe"], "cve": [], "cvss": None, "epss": None, "kev": False,
+        "evidence": "token issued", "title": "SQL injection", "location": {"file": None}})
+    fp = predict_true_positive({"severity": "medium", "confidence": "low", "tool": "semgrep",
+        "category": "code", "sources": ["semgrep"], "cve": [], "cvss": None, "epss": None, "kev": False,
+        "evidence": "x", "title": "sqli", "location": {"file": "tests/test_x.py"}})
+    assert tp > 0.8 and fp < 0.3

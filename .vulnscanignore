@@ -1,0 +1,13 @@
+# Paths VulnScan ignores when scanning this project.
+# gitignore-style globs, one per line. Findings inside these paths are dropped.
+#
+# These folders are DELIBERATELY vulnerable test assets — they exist so the
+# scanner has something to detect and so you can verify it works. They are not
+# part of the tool's running code, so they must not count as the tool's own
+# vulnerabilities.
+tests/
+demo/chatbot/
+
+# Add your own exclusions below, e.g.:
+# third_party/
+# **/generated/

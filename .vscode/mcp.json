@@ -1,0 +1,23 @@
+{
+  "inputs": [
+    { "type": "promptString", "id": "github_token", "description": "GitHub fine-grained token (read-only)", "password": true }
+  ],
+  "servers": {
+    "vulnscan": {
+      "type": "stdio",
+      "command": "docker",
+      "args": ["exec", "-i", "vulnscan-api", "python", "-m", "vulnscan.mcp_server"]
+    },
+    "semgrep": {
+      "type": "stdio",
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "ghcr.io/semgrep/mcp", "-t", "stdio"]
+    },
+    "github": {
+      "type": "stdio",
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN", "ghcr.io/github/github-mcp-server"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "${input:github_token}" }
+    }
+  }
+}

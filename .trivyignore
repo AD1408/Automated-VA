@@ -1,0 +1,8 @@
+# Trivy ignore list for VulnScan's own infrastructure, with justifications.
+# These are reviewed, accepted trade-offs — the equivalent of a `# nosec` for IaC.
+
+# AVD-DS-0002 "Image user should not be root": the container does NOT run as root.
+# It starts as root only to fix the data-volume ownership, then drops to the
+# unprivileged 'scanner' user via gosu (see docker/entrypoint.sh). Trivy's static
+# check cannot see the runtime privilege drop, so this is a false positive for us.
+AVD-DS-0002

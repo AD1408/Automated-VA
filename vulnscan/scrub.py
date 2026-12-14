@@ -1,0 +1,68 @@
+"""Redact secrets the scanners may capture before they are stored or shown.
+
+A security tool must not become a place where discovered secrets sit in clear text. Any
+credential captured in a finding's evidence/description is replaced with an irreversible
+tag `[REDACTED:<sha256[:8]>]`. The short hash lets you tell two occurrences apart and
+confirm a fix without ever persisting the secret itself.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+
+from .models import Finding
+
+# High-signal secret shapes. Order matters (longest/most specific first).
+_PATTERNS = [
+    re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----[\s\S]+?-----END (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----"),
+    re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b"),                       # OpenAI-style
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b"),                  # GitHub tokens
+    re.compile(r"\bhf_[A-Za-z0-9]{30,}\b"),                         # Hugging Face
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"),              # Slack
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),                            # AWS access key id
+    re.compile(r"\bAIza[0-9A-Za-z_\-]{35}\b"),                      # Google API key
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),  # JWT
+    re.compile(r"\b(?:AccountKey|SharedAccessKey)=[A-Za-z0-9+/=]{20,}"),  # Azure
+    re.compile(r"(?i)\b(?:api[_-]?key|secret|passwd|password|token|authorization)\b\s*[:=]\s*[\"']?([A-Za-z0-9/+_\-]{8,})[\"']?"),
+]
+_TAG = "[REDACTED:{h}]"
+
+
+def _hash(s: str) -> str:
+    return hashlib.sha256(s.encode("utf-8", "ignore")).hexdigest()[:8]
+
+
+def redact(text: str) -> tuple[str, int]:
+    """Return (scrubbed_text, count_redacted)."""
+    if not text:
+        return text, 0
+    count = 0
+
+    def _sub_full(m: re.Match) -> str:
+        nonlocal count
+        count += 1
+        return _TAG.format(h=_hash(m.group(0)))
+
+    def _sub_group(m: re.Match) -> str:
+        nonlocal count
+        count += 1
+        secret = m.group(1)
+        return m.group(0).replace(secret, _TAG.format(h=_hash(secret)))
+
+    out = text
+    for pat in _PATTERNS[:-1]:
+        out = pat.sub(_sub_full, out)
+    out = _PATTERNS[-1].sub(_sub_group, out)  # keyword=value: keep the key, redact the value
+    return out, count
+
+
+def scrub_findings(findings: list[Finding], log=lambda *_: None) -> int:
+    """Redact secrets in every finding's evidence and description. Returns total redactions."""
+    total = 0
+    for f in findings:
+        f.evidence, c1 = redact(f.evidence)
+        f.description, c2 = redact(f.description)
+        total += c1 + c2
+    if total:
+        log(f"scrubbed {total} exposed secret value(s) from findings before storage")
+    return total

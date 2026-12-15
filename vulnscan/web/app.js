@@ -523,6 +523,22 @@ let result = null, filt = { sev: new Set(), verdict: new Set(), q: "", tool: "",
 
 async function renderResults(id) {
   result = await api(`/api/scans/${encodeURIComponent(id)}/result`);
+  // Scan finished: collapse the live panel. Its counters are RAW (every finding the tools
+  // stream in, before de-duplication, false-positive filtering and excluding the bundled
+  // test fixtures), so leaving them next to the final triaged numbers below looks like a
+  // contradiction. Keep them one click away via a toggle.
+  const live = $("#live");
+  if (live && !$("#liveToggle")) {
+    live.style.display = "none";
+    const bar = document.createElement("div");
+    bar.innerHTML = `<button class="btn" id="liveToggle" style="margin-bottom:14px">▸ Show live scan log (raw, pre-triage)</button>`;
+    live.parentNode.insertBefore(bar, live);
+    $("#liveToggle").onclick = () => {
+      const show = live.style.display === "none";
+      live.style.display = show ? "" : "none";
+      $("#liveToggle").textContent = (show ? "▾ Hide" : "▸ Show") + " live scan log (raw, pre-triage)";
+    };
+  }
   filt = { sev: new Set(), verdict: new Set(), q: "", tool: "", owasp: "", showFp: false };
   const s = result.summary, c = s.counts;
   const riskColor = { critical: "var(--sev-critical)", high: "var(--sev-high)", medium: "var(--sev-medium)", low: "var(--sev-low)", none: "var(--ok)" }[s.risk];

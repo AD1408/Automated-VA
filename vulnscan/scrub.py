@@ -62,7 +62,8 @@ def scrub_findings(findings: list[Finding], log=lambda *_: None) -> int:
     for f in findings:
         f.evidence, c1 = redact(f.evidence)
         f.description, c2 = redact(f.description)
-        total += c1 + c2
+        f.snippet, c3 = redact(f.snippet)  # a code snippet must never leak a live secret either
+        total += c1 + c2 + c3
     if total:
         log(f"scrubbed {total} exposed secret value(s) from findings before storage")
     return total

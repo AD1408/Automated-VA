@@ -704,9 +704,16 @@ function drawRemediation(id, rep, isCode) {
       ${isCode ? `<div class="rem-stat"><b>${c.files_changed}</b><small>files changed</small></div>` : ""}
     </div>
     <div class="rem-note muted">${isCode
-      ? "Auto-fixed items will clear on re-scan (dependency bumps need a reinstall to fully verify). The original is kept untouched — the rollback download is the pristine copy."
+      ? "We cloned the whole project into the tool, patched a copy, and kept the original untouched (the rollback download is that pristine copy). Dependency bumps need a reinstall to fully verify."
       : "No files were changed (live target). Below is the exact fix for each finding — apply it to your server/app and re-scan."}</div>
     ${dls || guideDl ? `<div class="dl" style="margin-top:14px">${dls}${guideDl}</div>` : ""}
+    ${isCode && c.files_changed ? `<div class="verify-loop">
+      <b>Verify the fixes</b>
+      <ol><li>Download the <b>fixed project .zip</b> above.</li>
+      <li>Start a <b>new scan</b> and upload that .zip (choose the <b>ZIP</b> target).</li>
+      <li>The fixed findings should no longer appear — that's your confirmation.</li></ol>
+      <span class="muted" style="font-size:12px">Prefer one click? <button class="btn" id="remRescanInline">🔁 Re-scan the fixed version now</button></span>
+    </div>` : ""}
     ${fixedList ? `<h4 class="rem-h">✅ ${isCode ? "Fixed automatically" : "Covered in guide"}</h4><div class="rem-list">${fixedList}</div>` : ""}
     ${reviewList ? `<h4 class="rem-h">👀 Needs your review (${rep.needs_review.length})</h4><div class="rem-list">${reviewList}</div>` : ""}
   </div>`;
@@ -716,11 +723,13 @@ function drawRemediation(id, rep, isCode) {
     try { const r = await api(`${base}/remediate`, { method: "POST" }); drawRemediation(id, r, isCode); }
     catch (e) { toast(e.message, true); redo.disabled = false; redo.textContent = "Re-run remediation"; }
   };
-  const rescan = $("#remRescan"); if (rescan) rescan.onclick = async () => {
-    rescan.disabled = true; rescan.innerHTML = `<span class="spin"></span> Starting…`;
+  const doRescan = async (btn, label) => {
+    btn.disabled = true; btn.innerHTML = `<span class="spin"></span> Starting…`;
     try { const r = await api(`${base}/remediate/rescan`, { method: "POST" }); toast("Re-scanning the fixed project…"); location.hash = `#/scan/${r.id}`; }
-    catch (e) { toast(e.message, true); rescan.disabled = false; rescan.textContent = "🔁 Re-scan fixed version"; }
+    catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = label; }
   };
+  const rescan = $("#remRescan"); if (rescan) rescan.onclick = () => doRescan(rescan, "🔁 Re-scan fixed version");
+  const rescanInline = $("#remRescanInline"); if (rescanInline) rescanInline.onclick = () => doRescan(rescanInline, "🔁 Re-scan the fixed version now");
 }
 
 function accuracyPanel(a) {
@@ -804,6 +813,66 @@ function drawFindings() {
   $$(".frow", list).forEach((r) => r.onclick = () => openFinding(r.dataset.id));
 }
 
+// exact location + vulnerable source line(s), with the offending line highlighted
+function snippetHTML(f) {
+  const l = f.location || {};
+  if (!f.snippet || !l.file) return "";
+  const start = f.snippet_start || 1;
+  const bad = l.line || -1;
+  const rows = f.snippet.split("\n").map((line, i) => {
+    const no = start + i;
+    const hot = no === bad;
+    return `<div class="code-ln${hot ? " hot" : ""}"><span class="code-no">${no}</span><code>${esc(line) || " "}</code>${hot ? '<span class="code-arrow">◄ here</span>' : ""}</div>`;
+  }).join("");
+  return `<div class="snip">
+    <div class="snip-head"><span class="snip-file">${esc(l.file)}</span>${bad > 0 ? `<span class="snip-line">line ${bad}</span>` : ""}</div>
+    <div class="code-block">${rows}</div>
+  </div>`;
+}
+
+// is this finding one the tool can patch in a backend source copy?
+function fixable(f) {
+  const kind = result?.meta?.kind;
+  return f.status === "open" && (kind === "repo" || kind === "zip")
+    && ["code", "secret", "dependency", "iac"].includes(f.category);
+}
+
+// colourised unified diff
+function diffHTML(d) {
+  return (d || "").split("\n").map((line) => {
+    const cls = line.startsWith("+++") || line.startsWith("---") ? "d-file"
+      : line.startsWith("@@") ? "d-hunk"
+      : line.startsWith("+") ? "d-add"
+      : line.startsWith("-") ? "d-del" : "";
+    return `<span class="${cls}">${esc(line) || " "}</span>`;
+  }).join("\n");
+}
+
+async function fixFinding(fid) {
+  const btn = $("#fixBtn"), out = $("#fixOut");
+  btn.disabled = true; btn.innerHTML = `<span class="spinner"></span> Fixing…`;
+  const sid = result.meta.scan_id;
+  try {
+    const r = await api(`/api/scans/${encodeURIComponent(sid)}/findings/${encodeURIComponent(fid)}/fix`, { method: "POST" });
+    if (r.fixed) {
+      btn.innerHTML = "✓ Fixed"; btn.classList.add("on-ok"); btn.disabled = true;
+      out.innerHTML = `<div class="fixok">✅ ${esc(r.summary)}${r.already ? " (already applied earlier)" : ""}</div>
+        ${r.diff ? `<div class="diff-label">${esc(r.file)} — changes vs original</div><pre class="diffpre">${diffHTML(r.diff)}</pre>` : ""}
+        <div class="muted" style="font-size:12px;margin-top:8px">Saved into the fixed project (${r.counts.auto_fixed} fix${r.counts.auto_fixed === 1 ? "" : "es"} so far).
+        <a href="/api/scans/${encodeURIComponent(sid)}/remediated.zip">⬇ Download fixed .zip</a>, then upload it as a new ZIP scan to verify it's gone.</div>`;
+      const idx = result.findings.findIndex((x) => x.id === fid);
+      if (idx >= 0) { result.findings[idx]._fixed = true; }
+      mountRemediation(sid, result);  // refresh the remediation card totals
+    } else {
+      btn.disabled = false; btn.innerHTML = "🔧 Fix this finding";
+      out.innerHTML = `<div class="fixno"><b>Couldn't auto-fix.</b> ${esc(r.reason)}</div>`;
+    }
+  } catch (e) {
+    btn.disabled = false; btn.innerHTML = "🔧 Fix this finding";
+    out.innerHTML = `<div class="fixno">${esc(e.message)}</div>`;
+  }
+}
+
 // ------------------------------------------------------------------ drawer
 function openFinding(fid) {
   const f = result.findings.find((x) => x.id === fid); if (!f) return;
@@ -812,6 +881,7 @@ function openFinding(fid) {
     ${sevPill(f.severity)} ${verdictPill(f)}
     <h2>${esc(f.title)}</h2>
     <div class="mono muted" style="font-size:12.5px;word-break:break-all">${esc(locText(l))}${l.method ? " · " + esc(l.method) : ""}</div>
+    ${snippetHTML(f)}
     <div class="acc-box">
       <div class="acc-box-top"><span>Confidence this is real</span><b>${f.confidence_score}%</b></div>
       ${confMeter(f.confidence_score)}
@@ -828,6 +898,10 @@ function openFinding(fid) {
     ${f.description ? `<div class="k">Description</div><div>${esc(f.description).replace(/\n/g, "<br>")}</div>` : ""}
     ${f.evidence ? `<div class="k">Evidence</div><pre>${esc(f.evidence)}</pre>` : ""}
     ${f.remediation || f.fixed_version ? `<div class="k">How to fix</div><div>${esc(f.remediation)}${f.fixed_version ? ` <b>Fixed in ${esc(f.fixed_version)}</b>` : ""}</div>` : ""}
+    ${fixable(f) ? `<div class="k">Fix it in the tool</div>
+      <div class="fixbox"><button class="btn primary" id="fixBtn">🔧 Fix this finding</button>
+        <span class="muted" style="font-size:12px">Patches the backend copy of the project — review the diff, then download the fixed project and re-scan.</span></div>
+      <div id="fixOut"></div>` : ""}
     ${f.guidance ? `<div class="k">Knowledge base (RAG)</div><div class="guidance">${md(f.guidance)}</div>` : ""}
     ${f.triage_note ? `<div class="k">AI triage</div><div class="muted">${esc(f.triage_note)}</div>` : ""}
     ${f.references.length ? `<div class="k">References</div>${f.references.slice(0, 6).map((u) => /^https?:\/\//.test(u) ? `<div style="word-break:break-all;font-size:13px"><a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u)}</a></div>` : "").join("")}` : ""}
@@ -852,6 +926,7 @@ function openFinding(fid) {
   $("#vConfirm").onclick = () => setVerdict(f.user_verdict === "confirmed" ? "" : "confirmed");
   $("#vDismiss").onclick = () => setVerdict(f.user_verdict === "dismissed" ? "" : "dismissed");
   if ($("#vReset")) $("#vReset").onclick = () => setVerdict("");
+  if ($("#fixBtn")) $("#fixBtn").onclick = () => fixFinding(fid);
   $("#drawer").classList.add("open"); $("#drawer").setAttribute("aria-hidden", "false"); $("#scrim").classList.add("on");
   $("#drawer .drawer-inner").scrollTop = 0;
 }

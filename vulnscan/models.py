@@ -91,6 +91,8 @@ class Finding(BaseModel):
     remediation: str = ""
     references: list[str] = Field(default_factory=list)
     location: Location = Field(default_factory=Location)
+    snippet: str = ""            # exact source line(s) around the finding, for display
+    snippet_start: int | None = None  # 1-based line number of the snippet's first line
     cwe: list[str] = Field(default_factory=list)  # "CWE-89"
     cve: list[str] = Field(default_factory=list)
     owasp: list[str] = Field(default_factory=list)  # "A05:2025"

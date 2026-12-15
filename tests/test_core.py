@@ -266,6 +266,43 @@ def test_learned_accuracy_model():
     assert tp > 0.8 and fp < 0.3
 
 
+def test_apply_single_finding(tmp_path):
+    from vulnscan.remediate import apply_single, rebuild_patch
+    from vulnscan.models import Finding, Location, Severity
+    src = tmp_path / "proj"; src.mkdir()
+    (src / "app.py").write_text("import yaml\nx = yaml.load(open('c'))\nr = get(u, verify=False)\n")
+    out = tmp_path / "rem"
+    f_yaml = Finding(title="yaml.load", tool="semgrep", category="code", severity=Severity.high,
+                     rule_id="yaml_unsafe_load", location=Location(file="app.py", line=2))
+    f_web = Finding(title="SQLi", tool="webprobe", category="web", severity=Severity.critical,
+                    location=Location(url="http://t"))
+    f_fp = Finding(title="x", tool="semgrep", category="code", severity=Severity.low,
+                   status="likely_false_positive", location=Location(file="app.py", line=2))
+    r1 = apply_single(src, f_yaml, out)
+    assert r1["fixed"] and r1["file"] == "app.py" and r1["diff"]
+    assert "yaml.safe_load(" in (out / "remediated" / "app.py").read_text()
+    # original tree is preserved untouched (rollback baseline)
+    assert "yaml.load(" in (out / "original" / "app.py").read_text()
+    # a live-site finding and an FP both decline with a reason, not a crash
+    assert apply_single(src, f_web, out)["fixed"] is False
+    assert apply_single(src, f_fp, out)["fixed"] is False
+    assert rebuild_patch(out, ["app.py"]).strip()
+
+
+def test_snippet_extraction_and_scrub(tmp_path):
+    from vulnscan.correlate import attach_snippets
+    from vulnscan.scrub import scrub_findings
+    from vulnscan.models import Finding, Location, Severity
+    d = tmp_path / "s"; d.mkdir()
+    (d / "a.py").write_text("one\ntwo\nAPI='sk-abcdefghij1234567890abcd'\nfour\nfive\n")
+    f = Finding(title="secret", tool="gitleaks", category="secret", severity=Severity.high,
+                location=Location(file="a.py", line=3))
+    assert attach_snippets([f], d) == 1
+    assert f.snippet_start == 1 and "two" in f.snippet  # context captured around line 3
+    scrub_findings([f])
+    assert "sk-abcdefghij" not in f.snippet and "[REDACTED:" in f.snippet  # secret never persisted
+
+
 def test_scan_confidence_model():
     from vulnscan.models import Finding, Location, Severity
     from vulnscan.correlate import score_accuracy, accuracy_summary

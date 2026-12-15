@@ -688,3 +688,39 @@ body::after { content: ""; position: fixed; z-index: -1; width: 42vw; height: 42
   text-transform: uppercase; color: var(--accent, #7aa2f7); border: 1px solid var(--accent, #7aa2f7);
   border-radius: 5px; padding: 1px 6px; margin-right: 6px;
 }
+
+/* exact vulnerable code snippet in the finding drawer */
+.snip { margin: 12px 0 4px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.snip-head { display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  padding: 7px 11px; background: rgba(255,255,255,.03); border-bottom: 1px solid var(--line);
+  font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+.snip-file { color: var(--text); word-break: break-all; }
+.snip-line { color: var(--muted); white-space: nowrap; }
+.code-block { background: #05070d; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; line-height: 1.65; padding: 6px 0; overflow-x: auto; }
+.code-ln { display: flex; align-items: baseline; gap: 10px; padding: 0 12px; white-space: pre; }
+.code-ln code { color: #c9d4e3; background: none; padding: 0; }
+.code-no { color: #46506a; min-width: 30px; text-align: right; user-select: none; flex: 0 0 auto; }
+.code-ln.hot { background: rgba(255,92,92,.14); }
+.code-ln.hot code { color: #ffd7d7; }
+.code-ln.hot .code-no { color: var(--sev-high); font-weight: 700; }
+.code-arrow { color: var(--sev-high); font-size: 11px; margin-left: 8px; flex: 0 0 auto; }
+
+/* per-finding Fix button + diff */
+.fixbox { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
+.fixok { color: var(--ok); font-size: 13px; margin-top: 10px; font-weight: 600; }
+.fixno { color: var(--sev-medium); font-size: 12.5px; margin-top: 10px; line-height: 1.5; }
+.diff-label { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 10px 0 5px; }
+.diffpre { background: #05070d; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
+  font-family: ui-monospace, Menlo, monospace; font-size: 12px; line-height: 1.6; overflow-x: auto; white-space: pre; }
+.diffpre .d-add { color: #7ee787; display: block; }
+.diffpre .d-del { color: #ff7b72; display: block; }
+.diffpre .d-hunk { color: #79c0ff; display: block; }
+.diffpre .d-file { color: #8b949e; display: block; }
+.btn.on-ok { border-color: var(--ok); color: var(--ok); }
+
+/* repo → fixed-zip → re-upload verification loop */
+.verify-loop { margin-top: 14px; padding: 12px 14px; border: 1px solid var(--line);
+  border-left: 3px solid var(--accent-2, #7aa2f7); border-radius: 9px; background: rgba(255,255,255,.02); }
+.verify-loop > b { font-size: 13px; }
+.verify-loop ol { margin: 8px 0 8px 18px; padding: 0; font-size: 12.5px; color: var(--muted); line-height: 1.7; }
+.verify-loop ol b { color: var(--text); }

@@ -287,6 +287,44 @@ def attach_guidance(findings: list[Finding]) -> None:
             f.guidance = guidance_text(f)
 
 
+def attach_snippets(findings: list[Finding], source_dir, context: int = 3) -> int:
+    """Capture the exact source lines around each file-based finding so the UI can show
+    precisely where the vulnerability is, with the offending line highlighted. Secret values
+    in the captured lines are scrubbed later by scrub_findings. Returns how many were attached."""
+    if not source_dir:
+        return 0
+    from pathlib import Path
+    root = Path(source_dir)
+    cache: dict = {}
+    n = 0
+    for f in findings:
+        if f.snippet or not f.location.file or not f.location.line:
+            continue
+        p = root / f.location.file
+        if not p.is_file():
+            alt = root / Path(f.location.file).name
+            p = alt if alt.is_file() else p
+        if not p.is_file():
+            continue
+        try:
+            lines = cache.get(p)
+            if lines is None:
+                lines = p.read_text(errors="ignore").splitlines()
+                cache[p] = lines
+        except Exception:
+            continue
+        ln = f.location.line
+        if ln < 1 or ln > len(lines):
+            continue
+        start = max(1, ln - context)
+        end = min(len(lines), ln + context)
+        # cap very long lines so one minified line can't blow up the payload
+        f.snippet = "\n".join(line[:400] for line in lines[start - 1:end])
+        f.snippet_start = start
+        n += 1
+    return n
+
+
 # ------------------------------------------------------------------ LLM triage
 TRIAGE_SYSTEM = """You are an application-security triage assistant. For each finding decide whether it is likely a
 false positive given the evidence and code context. Be conservative: only mark likely_false_positive when the evidence

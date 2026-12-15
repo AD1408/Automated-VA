@@ -303,8 +303,12 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
         findings = merge(findings)
         enrich(findings, settings, progress.log)
         attach_guidance(findings)
+        from .correlate import attach_snippets
+        ns = attach_snippets(findings, ctx.source_dir)  # exact vulnerable line(s) for the UI
+        if ns:
+            progress.log(f"captured source snippets for {ns} finding(s)")
         from .scrub import scrub_findings
-        scrub_findings(findings, progress.log)  # never persist captured secrets in clear text
+        scrub_findings(findings, progress.log)  # never persist captured secrets in clear text (snippet included)
         progress.log(f"{raw_count} raw findings -> {len(findings)} after de-duplication")
         # ---------------------------------------------------------------- triage
         progress.stage("triage")

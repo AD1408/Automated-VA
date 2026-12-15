@@ -430,6 +430,61 @@ def _diff(before_root: Path, after_root: Path, rel_files: set[str]) -> str:
     return "\n".join(chunks)
 
 
+def _dispatch_fixer(fixed_root: Path, f: Finding, used_env_names: set[str]) -> dict | None:
+    """Route a finding to the right fixer. Returns a success dict ({file,summary,kind}),
+    a skip dict ({skip_reason}), or None. Shared by bulk remediate() and apply_single()."""
+    if f.category == "dependency":
+        return _remediate_dependency(fixed_root, f)
+    if f.category == "secret":
+        return _remediate_secret(fixed_root, f, used_env_names)
+    if f.category == "iac":
+        return _remediate_iac(fixed_root, f)
+    if f.category == "code":
+        return _remediate_code(fixed_root, f)
+    return {"skip_reason": _why_manual(f)}  # web / network / tls / cloud / ai — no source patch
+
+
+def _ensure_trees(source_dir: Path, out_dir: Path) -> tuple[Path, Path]:
+    """Make sure the pristine (rollback) and remediated working copies exist."""
+    pristine = out_dir / "original"
+    fixed = out_dir / "remediated"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if not pristine.exists():
+        _copy_tree(source_dir, pristine)
+    if not fixed.exists():
+        _copy_tree(source_dir, fixed)
+    return pristine, fixed
+
+
+def apply_single(source_dir: Path, finding: Finding, out_dir: Path,
+                 used_env_names: set[str] | None = None) -> dict:
+    """Fix ONE finding in the remediated working copy (creating it from source if needed).
+    Returns {fixed, file, kind, summary, diff} on success, or {fixed: False, reason} otherwise.
+    Used by the per-finding 'Fix' button so a user can fix exactly what they're looking at."""
+    source_dir, out_dir = Path(source_dir), Path(out_dir)
+    pristine, fixed = _ensure_trees(source_dir, out_dir)
+    used = used_env_names if used_env_names is not None else set()
+    if not _eligible(finding):
+        return {"fixed": False, "reason": "This finding was triaged as a likely false positive — nothing to fix."}
+    try:
+        res = _dispatch_fixer(fixed, finding, used)
+    except Exception as e:
+        return {"fixed": False, "reason": f"The automatic fixer errored ({e.__class__.__name__}) — apply the guidance manually."}
+    if res and res.get("summary"):
+        rel = res["file"]
+        return {"fixed": True, "file": rel, "kind": res["kind"], "summary": res["summary"],
+                "diff": _diff(pristine, fixed, {rel})}
+    return {"fixed": False, "reason": (res or {}).get("skip_reason") or _why_manual(finding)}
+
+
+def rebuild_patch(out_dir: Path, files_changed: list[str]) -> str:
+    """Recompute the unified diff (original vs remediated) across the changed files and persist it."""
+    out_dir = Path(out_dir)
+    patch = _diff(out_dir / "original", out_dir / "remediated", set(files_changed))
+    (out_dir / "remediation.patch").write_text(patch)
+    return patch
+
+
 def remediate(source_dir: Path, findings: list[Finding], out_dir: Path, log=print) -> dict:
     """Patch a copy of ``source_dir`` to fix what we safely can. Returns a report dict."""
     source_dir = Path(source_dir)
@@ -463,16 +518,7 @@ def remediate(source_dir: Path, findings: list[Finding], out_dir: Path, log=prin
     for f in elig:
         done, reason = False, ""
         try:
-            if f.category == "dependency":
-                done, reason = record(f, _remediate_dependency(fixed, f))
-            elif f.category == "secret":
-                done, reason = record(f, _remediate_secret(fixed, f, used_env_names))
-            elif f.category == "iac":
-                done, reason = record(f, _remediate_iac(fixed, f))
-            elif f.category == "code":
-                done, reason = record(f, _remediate_code(fixed, f))
-            else:
-                reason = _why_manual(f)  # web / network / tls / cloud / ai — no source patch
+            done, reason = record(f, _dispatch_fixer(fixed, f, used_env_names))
         except Exception as e:  # one bad fix must never abort remediation
             log(f"remediation: skipped {f.fingerprint} ({e.__class__.__name__}: {e})")
             done, reason = False, f"The automatic fixer hit an unexpected error ({e.__class__.__name__}) on this finding — apply the guidance manually."

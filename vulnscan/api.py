@@ -316,6 +316,70 @@ def get_remediation(scan_id: str):
     return JSONResponse(json.loads(p.read_text()))
 
 
+@app.post("/api/scans/{scan_id}/findings/{fid}/fix", dependencies=[Depends(auth)])
+def fix_one_finding(scan_id: str, fid: str):
+    """Fix a single finding in the backend copy (the per-finding 'Fix' button).
+    Accumulates the fix into the same remediated tree / patch / downloadable zip."""
+    from .models import Finding
+    from .remediate import apply_single, rebuild_patch
+    result = _load_result(scan_id)
+    kind = (result.get("meta") or {}).get("kind")
+    if kind not in ("repo", "zip"):
+        raise HTTPException(409, "This target has no source files to patch — it's a live site/API. Apply the fix to your server and re-scan.")
+    findings = [Finding.model_validate(d) for d in result.get("findings", [])]
+    target = next((f for f in findings if f.fingerprint == fid), None)
+    if target is None:
+        raise HTTPException(404, "finding not found")
+    src = _locate_source(scan_id, result)
+    if not src:
+        raise HTTPException(409, "Source files for this scan are no longer available — re-run the scan, then fix.")
+    out_dir = _scan_dir(scan_id) / "remediation"
+
+    # load (or start) the accumulated remediation report
+    rep_path = out_dir / "remediation.json"
+    report = json.loads(rep_path.read_text()) if rep_path.exists() else {
+        "counts": {"auto_fixed": 0, "needs_review": 0, "files_changed": 0},
+        "auto_fixed": [], "needs_review": [], "files_changed": [], "has_patch": False, "kind": kind}
+
+    # already fixed earlier? return its recorded fix + a fresh diff
+    existing = next((a for a in report.get("auto_fixed", []) if a["id"] == fid), None)
+    if existing:
+        patch = rebuild_patch(out_dir, report.get("files_changed", []))
+        return {"fixed": True, "already": True, "file": existing["file"], "kind": existing.get("kind"),
+                "summary": existing["summary"], "diff": _file_diff(out_dir, existing["file"]),
+                "counts": report["counts"]}
+
+    res = apply_single(src, target, out_dir)
+    if not res.get("fixed"):
+        return {"fixed": False, "reason": res.get("reason", "Could not auto-fix this finding."), "id": fid}
+
+    # record it: add to auto_fixed, drop from needs_review, track the changed file
+    report.setdefault("auto_fixed", []).append({
+        "id": fid, "title": target.title, "severity": target.severity.value,
+        "file": res["file"], "kind": res["kind"], "summary": res["summary"]})
+    report["needs_review"] = [n for n in report.get("needs_review", []) if n.get("id") != fid]
+    cf = set(report.get("files_changed", [])) | {res["file"]}
+    report["files_changed"] = sorted(cf)
+    report["counts"] = {"auto_fixed": len(report["auto_fixed"]),
+                        "needs_review": len(report["needs_review"]), "files_changed": len(cf)}
+    report["downloadable"] = True
+    patch = rebuild_patch(out_dir, report["files_changed"])
+    report["has_patch"] = bool(patch)
+    report["kind"] = kind
+    rep_path.write_text(json.dumps(report, indent=1))
+    # invalidate the cached zip so the next download reflects this fix
+    z = out_dir / "remediated.zip"
+    if z.exists():
+        z.unlink()
+    return {"fixed": True, "file": res["file"], "kind": res["kind"], "summary": res["summary"],
+            "diff": res["diff"], "counts": report["counts"]}
+
+
+def _file_diff(out_dir: Path, rel: str) -> str:
+    from .remediate import _diff
+    return _diff(out_dir / "original", out_dir / "remediated", {rel})
+
+
 @app.get("/api/scans/{scan_id}/remediated.zip", dependencies=[Depends(auth)])
 def download_remediated(scan_id: str):
     from .remediate import zip_dir

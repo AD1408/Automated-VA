@@ -487,6 +487,7 @@ def remediate(source_dir: Path, findings: list[Finding], out_dir: Path, log=prin
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "counts": {"auto_fixed": len(auto_fixed), "needs_review": len(needs_review),
                    "files_changed": len(changed_files)},
+        "downloadable": len(changed_files) > 0,
         "auto_fixed": auto_fixed,
         "needs_review": needs_review,
         "files_changed": sorted(changed_files),

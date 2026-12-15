@@ -649,9 +649,12 @@ function drawRemediation(id, rep, isCode) {
   const host = $("#remedi"); if (!host) return;
   const c = rep.counts;
   const base = `/api/scans/${encodeURIComponent(id)}`;
-  const dls = isCode && rep.downloadable ? `
+  // downloadable if any files were changed — works whether rep came from the live POST
+  // (has .downloadable) or from the stored remediation.json (only has counts).
+  const downloadable = isCode && (rep.downloadable ?? ((c.files_changed || 0) > 0));
+  const dls = downloadable ? `
     <a class="btn primary" href="${base}/remediated.zip">⬇ Download fixed project</a>
-    ${rep.has_patch ? `<a class="btn" href="${base}/remediation.patch">📝 Review patch (.diff)</a>` : ""}
+    ${rep.has_patch !== false ? `<a class="btn" href="${base}/remediation.patch">📝 Review patch (.diff)</a>` : ""}
     <a class="btn" href="${base}/original.zip" title="Pristine pre-fix copy">↺ Download original (rollback)</a>
     <button class="btn" id="remRescan">🔁 Re-scan fixed version</button>` : "";
   const guideDl = !isCode ? `<a class="btn primary" href="${base}/remediation-guide.md">⬇ Download remediation guide (.md)</a>` : "";

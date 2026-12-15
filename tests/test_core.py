@@ -170,6 +170,12 @@ def test_heuristic_triage():
     assert placeholder.status == "likely_false_positive"
     assert real.status == "open"
     assert testcode.status == "likely_false_positive"
+    # vulnerable deps inside bundled fixtures must not inflate a real scan, even at critical severity
+    fixture_dep = Finding(title="CVE in flask", tool="grype", category="dependency", severity=Severity.critical, location=Location(file="tests/fixtures/vulnapp/requirements.txt"))
+    prod_dep = Finding(title="CVE in flask", tool="grype", category="dependency", severity=Severity.critical, location=Location(file="requirements.txt"))
+    heuristic_triage([fixture_dep, prod_dep])
+    assert fixture_dep.status == "likely_false_positive"
+    assert prod_dep.status == "open"
 
 
 def test_remediation_engine(tmp_path):

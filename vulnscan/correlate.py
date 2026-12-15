@@ -249,9 +249,18 @@ def heuristic_triage(findings: list[Finding], log=print) -> int:
                 f.triage_note = f.triage_note or "Looks like a placeholder/example value, not a live secret."
                 flagged += 1
                 continue
-        # pattern findings (SAST / secrets) inside test or example code are usually not production-exploitable
-        if f.tool in ("semgrep", "bandit", "gitleaks") and _TEST_PATH.search("/" + file):
-            if f.severity.rank <= Severity.medium.rank:
+        # anything living in test / fixture / example / sample / mock / docs paths is not on the
+        # deployed path: bundled fixtures are *intentionally* vulnerable (old deps, planted secrets,
+        # insecure patterns) so they must not inflate a scan of a repo that merely ships such fixtures.
+        if file and _TEST_PATH.search("/" + file):
+            # dependency / IaC / config findings here are scaffolding, whatever their CVE severity
+            if f.category in ("dependency", "iac", "cloud", "tls"):
+                f.status = "likely_false_positive"
+                f.triage_note = f.triage_note or "Located in test/fixture/example assets, not the deployed path."
+                flagged += 1
+                continue
+            # SAST / secret pattern findings in test code are usually not production-exploitable
+            if f.tool in ("semgrep", "bandit", "gitleaks") and f.severity.rank <= Severity.high.rank:
                 f.status = "likely_false_positive"
                 f.triage_note = f.triage_note or "Located in test/example/mock code, not the production path."
                 flagged += 1

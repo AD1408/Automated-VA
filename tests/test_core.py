@@ -212,6 +212,9 @@ def test_remediation_engine(tmp_path):
     # the web SQLi is surfaced for review, the false positive is skipped
     rt = [r["title"] for r in rep["needs_review"]]
     assert "SQLi" in rt and "fp secret" not in rt
+    # every unfixable finding must explain WHY it can't be auto-fixed
+    sqli = next(r for r in rep["needs_review"] if r["title"] == "SQLi")
+    assert sqli["reason"] and "no source file" in sqli["reason"].lower()
     # original is preserved untouched (rollback), and a patch exists
     assert "sk-abcdefghij" in (out / "original" / "app.py").read_text()
     assert (out / "remediation.patch").read_text().strip()
@@ -261,3 +264,30 @@ def test_learned_accuracy_model():
         "category": "code", "sources": ["semgrep"], "cve": [], "cvss": None, "epss": None, "kev": False,
         "evidence": "x", "title": "sqli", "location": {"file": "tests/test_x.py"}})
     assert tp > 0.8 and fp < 0.3
+
+
+def test_scan_confidence_model():
+    from vulnscan.models import Finding, Location, Severity
+    from vulnscan.correlate import score_accuracy, accuracy_summary
+    # one strong critical + one solid high, buried under info-level noise
+    fs = [
+        Finding(title="RCE", tool="grype", sources=["grype", "trivy"], category="dependency", severity=Severity.critical,
+                cve=["CVE-2024-1"], cvss=9.8, epss=0.7, kev=True, fixed_version="2.0",
+                evidence="pkg x 1.0", location=Location(component="x", version="1.0")),
+        Finding(title="SQLi", tool="webprobe", sources=["webprobe"], category="web", severity=Severity.high,
+                evidence="error-based", location=Location(url="http://t/p")),
+    ]
+    for i in range(8):
+        fs.append(Finding(title=f"minor {i}", tool="nikto", sources=["nikto"], category="web",
+                          severity=Severity.info, location=Location(url=f"http://t/{i}")))
+    score_accuracy(fs)
+    a = accuracy_summary(fs)
+    conf = a["confidence"]
+    # the risk-weighted scan confidence must NOT equal the flat mean, and must beat it here
+    # (the flat mean is dragged down by the 8 info findings; risk-weighting lifts the real signal)
+    assert a["scan_confidence"] != a["mean_confidence"]
+    assert a["scan_confidence"] > a["mean_confidence"]
+    assert conf["components"]["n_open"] == 10
+    assert conf["band"] in ("High", "Moderate", "Mixed", "Low")
+    assert "not a flat average" in conf["method"]
+    assert conf["model_trained"] is True  # ships a baseline fp_model.json

@@ -148,15 +148,15 @@ def _find_manifest_for(root: Path, finding: Finding) -> Path | None:
 
 
 def _remediate_dependency(root: Path, f: Finding) -> dict | None:
-    newver = _pick_fixed_version(f.fixed_version, f.location.version)
-    if not newver:
-        return None
-    manifest = _find_manifest_for(root, f)
-    if not manifest:
-        return None
     name = f.location.component or ""
     if not name:
-        return None
+        return {"skip_reason": "The scanner did not report which package is affected, so no version can be bumped automatically."}
+    newver = _pick_fixed_version(f.fixed_version, f.location.version)
+    if not newver:
+        return {"skip_reason": f"No fixed version is published for {name} yet — a version bump now would not clear this advisory."}
+    manifest = _find_manifest_for(root, f)
+    if not manifest:
+        return {"skip_reason": f"Couldn't locate a dependency manifest for {name} (requirements.txt / package.json / pom.xml …) in the project to edit."}
     text = manifest.read_text(errors="ignore")
     base = manifest.name.lower()
     if base.startswith("requirements") or base.endswith(".txt"):
@@ -166,7 +166,7 @@ def _remediate_dependency(root: Path, f: Finding) -> dict | None:
     else:
         new, ok = _fix_generic_version(text, name, f.location.version, newver)
     if not ok or new == text:
-        return None
+        return {"skip_reason": f"Found {manifest.name} but couldn't match {name} to rewrite its version — it's likely a transitive/indirect dependency or uses unusual pinning. Upgrade the top-level package that pulls it in."}
     manifest.write_text(new)
     rel = str(manifest.relative_to(root))
     lock_note = ""
@@ -213,20 +213,20 @@ def _env_reference(file_suffix: str, envname: str) -> str:
 def _remediate_secret(root: Path, f: Finding, used_names: set[str]) -> dict | None:
     fp = f.location.file
     if not fp:
-        return None
+        return {"skip_reason": "No source file was reported for the secret, so it can't be located to replace."}
     target = root / fp
     if not target.is_file():
         alt = root / Path(fp).name
         target = alt if alt.is_file() else target
     if not target.is_file():
-        return None
+        return {"skip_reason": f"The reported file '{fp}' is not in the ingested source tree (it may live outside the scanned path)."}
     try:
         lines = target.read_text(errors="ignore").splitlines(keepends=True)
     except Exception:
-        return None
+        return {"skip_reason": f"Couldn't read '{fp}' as text to edit (binary or unreadable)."}
     ln = (f.location.line or 0) - 1
     if not (0 <= ln < len(lines)):
-        return None
+        return {"skip_reason": "No usable line number was reported, so the exact secret can't be targeted without risking the wrong edit."}
     line = lines[ln]
     # derive a stable ENV name from the assignment key, else from the rule
     mkey = ASSIGN_RE.match(line)
@@ -248,7 +248,7 @@ def _remediate_secret(root: Path, f: Finding, used_names: set[str]) -> dict | No
         new_line = mkey.group("pre") + ref + line[mkey.end():]
         replaced = True
     if not replaced:
-        return None
+        return {"skip_reason": "The value on that line didn't match a recognised secret/assignment shape, so an automatic env-var swap could corrupt the code — move it to an env var by hand."}
     lines[ln] = new_line
     target.write_text("".join(lines))
     # record the env var in .env.example and make sure .env is git-ignored
@@ -332,13 +332,13 @@ def _remediate_iac(root: Path, f: Finding) -> dict | None:
     """Fix the common Dockerfile hardening findings trivy reports (non-root USER, HEALTHCHECK)."""
     fp = f.location.file
     if not _is_dockerfile(fp):
-        return None  # k8s / terraform etc. -> manual review
+        return {"skip_reason": "Kubernetes/Terraform/cloud IaC has no safe generic auto-fix (edits risk breaking your deployment) — apply the guidance to the manifest and re-scan."}
     target = root / fp
     if not target.is_file():
         alt = root / Path(fp).name
         target = alt if alt.is_file() else target
     if not target.is_file():
-        return None
+        return {"skip_reason": f"The reported Dockerfile '{fp}' is not in the ingested source tree."}
     text = target.read_text(errors="ignore")
     rid = (f.rule_id or "").upper()
     hay = f"{f.rule_id} {f.title} {f.description}".lower()
@@ -367,27 +367,27 @@ def _remediate_iac(root: Path, f: Finding) -> dict | None:
         lines = _insert_before_cmd(lines, block)
         target.write_text("\n".join(lines) + ("\n" if text.endswith("\n") else ""))
         return {"file": fp, "summary": "Added non-root USER (uid 10001)", "kind": "iac"}
-    return None
+    return {"skip_reason": "This Dockerfile finding isn't one of the hardening fixes we apply automatically (non-root USER / HEALTHCHECK) — fix it per the guidance."}
 
 
 def _remediate_code(root: Path, f: Finding) -> dict | None:
     fp = f.location.file
     if not fp:
-        return None
+        return {"skip_reason": "No source file was reported for this code finding, so there's nothing to patch automatically."}
     target = root / fp
     if not target.is_file():
-        return None
+        return {"skip_reason": f"The reported file '{fp}' is not in the ingested source tree."}
     hay = f"{f.rule_id} {f.title} {f.evidence}".lower()
     rule_idx = next((idx for key, idx in CODE_HINTS.items() if key in hay), None)
     if rule_idx is None:
-        return None
+        return {"skip_reason": "No safe, behaviour-preserving rewrite exists for this pattern — an automatic change could alter program logic (e.g. SQLi/auth fixes need to be designed), so a human must apply it."}
     label, fn = CODE_RULES[rule_idx]
     if fn is None:
-        return None
+        return {"skip_reason": f"The fix for '{label}' can't be applied safely without context — follow the guidance and re-scan."}
     try:
         lines = target.read_text(errors="ignore").splitlines(keepends=True)
     except Exception:
-        return None
+        return {"skip_reason": f"Couldn't read '{fp}' as text to edit."}
     # prefer the reported line; fall back to scanning the file
     idxs = []
     if f.location.line and 0 < f.location.line <= len(lines):
@@ -399,7 +399,7 @@ def _remediate_code(root: Path, f: Finding) -> dict | None:
             lines[i] = new
             target.write_text("".join(lines))
             return {"file": fp, "summary": f"Fixed: {label}", "kind": "code"}
-    return None
+    return {"skip_reason": f"Recognised this as '{label}' but couldn't find the exact vulnerable code on the reported line to rewrite (it may have moved or been refactored) — apply the fix manually."}
 
 
 # ---------------------------------------------------------------- orchestration
@@ -450,34 +450,38 @@ def remediate(source_dir: Path, findings: list[Finding], out_dir: Path, log=prin
     elig = [f for f in findings if _eligible(f)]
     log(f"remediation: {len(elig)} open finding(s) to consider")
 
-    def record(f: Finding, res: dict | None):
-        if res:
+    def record(f: Finding, res: dict | None) -> tuple[bool, str]:
+        """Returns (fixed?, reason-if-not-fixed)."""
+        if res and res.get("summary"):
             changed_files.add(res["file"])
             auto_fixed.append({"id": f.fingerprint, "title": f.title, "severity": f.severity.value,
                                "file": res["file"], "kind": res["kind"], "summary": res["summary"]})
-            return True
-        return False
+            return True, ""
+        # the fixer told us precisely why it couldn't; fall back to a category-level reason
+        return False, (res or {}).get("skip_reason") or _why_manual(f)
 
     for f in elig:
-        done = False
+        done, reason = False, ""
         try:
             if f.category == "dependency":
-                done = record(f, _remediate_dependency(fixed, f))
+                done, reason = record(f, _remediate_dependency(fixed, f))
             elif f.category == "secret":
-                done = record(f, _remediate_secret(fixed, f, used_env_names))
+                done, reason = record(f, _remediate_secret(fixed, f, used_env_names))
             elif f.category == "iac":
-                done = record(f, _remediate_iac(fixed, f))
+                done, reason = record(f, _remediate_iac(fixed, f))
             elif f.category == "code":
-                done = record(f, _remediate_code(fixed, f))
+                done, reason = record(f, _remediate_code(fixed, f))
+            else:
+                reason = _why_manual(f)  # web / network / tls / cloud / ai — no source patch
         except Exception as e:  # one bad fix must never abort remediation
             log(f"remediation: skipped {f.fingerprint} ({e.__class__.__name__}: {e})")
-            done = False
+            done, reason = False, f"The automatic fixer hit an unexpected error ({e.__class__.__name__}) on this finding — apply the guidance manually."
         if not done:
             needs_review.append({
                 "id": f.fingerprint, "title": f.title, "severity": f.severity.value,
                 "category": f.category, "location": f.location.short(),
                 "guidance": (f.remediation or f.guidance or "Review and fix manually.")[:600],
-                "reason": _why_manual(f),
+                "reason": reason,
             })
 
     patch = _diff(pristine, fixed, changed_files)

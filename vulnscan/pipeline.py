@@ -228,8 +228,17 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
         def execute(s: Scanner) -> list[Finding]:
             started = datetime.now(timezone.utc)
             t0 = time.time()
+            th = threading.current_thread()
             # expose the cancel check to runner.run() / ZAP / OpenVAS, which run on this same thread
-            threading.current_thread().cancel = cancelled  # type: ignore[attr-defined]
+            th.cancel = cancelled  # type: ignore[attr-defined]
+            # capture every backend command this scanner runs, show it live + keep it for the report
+            cmds: list[str] = []
+
+            def _cmd_sink(line: str) -> None:
+                cmds.append(line)
+                progress.log(f"  $ {line}")
+                progress.tool(s.name, commands=cmds[-20:])
+            th.cmd_sink = _cmd_sink  # type: ignore[attr-defined]
             if cancelled():
                 progress.tool(s.name, status="skipped", reason="scan cancelled")
                 return []
@@ -260,8 +269,9 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
                 if s.heavy:
                     heavy_lock.release()
             dur = round(time.time() - t0, 1)
+            th.cmd_sink = None  # type: ignore[attr-defined]
             tool_runs.append(ToolRun(tool=s.name, status=status, reason=reason, started_at=started, duration_s=dur,
-                                     findings=len(out)))
+                                     findings=len(out), commands=cmds))
             progress.tool(s.name, status=status.value, reason=reason, findings=len(out), duration=dur)
             progress.log(f"{s.name}: {status.value} in {dur}s, {len(out)} findings" + (f" ({reason})" if reason else ""))
             progress.add_findings(out)

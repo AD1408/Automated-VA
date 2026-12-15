@@ -590,8 +590,14 @@ async function renderResults(id) {
       <div class="flist" id="flist"></div>
     </div>
     <div class="card" style="margin-top:18px"><h3>Tool runs</h3>
+      <div class="muted" style="font-size:12.5px;margin:-4px 0 12px">Every scanner and the exact backend command it ran — click a tool with a ⌄ to see the commands (secrets are redacted).</div>
       <div class="tscroll"><table class="ttable"><tr><th>Tool</th><th>Status</th><th>Findings</th><th>Time</th><th>Notes</th></tr>
-      ${result.tool_runs.slice().sort((a, b) => a.tool.localeCompare(b.tool)).map((t) => `<tr><td><b>${esc(t.tool)}</b></td><td class="${t.status === "ok" ? "yes" : t.status === "failed" ? "no" : "muted"}">${esc(t.status.replace("_", " "))}</td><td>${t.findings}</td><td>${t.duration_s}s</td><td class="muted">${esc(t.reason)}</td></tr>`).join("")}
+      ${result.tool_runs.slice().sort((a, b) => a.tool.localeCompare(b.tool)).map((t) => {
+        const cmds = t.commands || [];
+        const head = `<tr class="${cmds.length ? "trow-cmd" : ""}" ${cmds.length ? `data-tool="${esc(t.tool)}"` : ""}><td><b>${esc(t.tool)}</b>${cmds.length ? ` <span class="cmd-caret">⌄</span>` : ""}</td><td class="${t.status === "ok" ? "yes" : t.status === "failed" ? "no" : "muted"}">${esc(t.status.replace("_", " "))}</td><td>${t.findings}</td><td>${t.duration_s}s</td><td class="muted">${esc(t.reason)}</td></tr>`;
+        const body = cmds.length ? `<tr class="cmd-row" data-for="${esc(t.tool)}" hidden><td colspan="5"><pre class="cmd-pre">${cmds.map((c) => "$ " + esc(c)).join("\n")}</pre></td></tr>` : "";
+        return head + body;
+      }).join("")}
       </table></div></div>
   </div>`;
   requestAnimationFrame(() => {
@@ -599,6 +605,13 @@ async function renderResults(id) {
     $("#gNeedle").style.transform = `rotate(${-90 + riskVal * 180}deg)`;
     $$(".stat b").forEach((b) => countUp(b, Number(b.dataset.to), 1100));
     animateRings($("#results"));
+    $$(".trow-cmd").forEach((row) => row.addEventListener("click", () => {
+      const body = $(`.cmd-row[data-for="${CSS.escape(row.dataset.tool)}"]`);
+      if (!body) return;
+      body.hidden = !body.hidden;
+      const caret = row.querySelector(".cmd-caret");
+      if (caret) caret.textContent = body.hidden ? "⌄" : "⌃";
+    }));
   });
   mountRemediation(id, result);
   $$(".chip[data-sev]").forEach((ch) => ch.onclick = () => { const k = ch.dataset.sev; filt.sev.has(k) ? filt.sev.delete(k) : filt.sev.add(k); ch.classList.toggle("on"); drawFindings(); });
@@ -679,8 +692,9 @@ function drawRemediation(id, rep, isCode) {
       <div><b>${esc(f.title)}</b><div class="muted" style="font-size:12px">${esc(f.file)} — ${esc(f.summary)}</div></div></div>`).join("");
   const reviewList = (rep.needs_review || []).map((f) => `
     <div class="rem-row"><span class="sev-dot" style="--c:var(--sev-${f.severity})"></span>
-      <div><b>${esc(f.title)}</b><div class="muted" style="font-size:12px">${esc(f.location || f.category || "")} — ${esc(f.reason || "")}</div>
-      <div class="muted" style="font-size:12px;margin-top:3px">${esc((f.guidance || "").slice(0, 240))}</div></div></div>`).join("");
+      <div><b>${esc(f.title)}</b><div class="muted" style="font-size:12px">${esc(f.location || f.category || "")}</div>
+      ${f.reason ? `<div class="rem-why"><span class="rem-why-tag">Can't auto-fix</span> ${esc(f.reason)}</div>` : ""}
+      ${f.guidance ? `<div class="muted" style="font-size:12px;margin-top:4px"><b style="color:var(--text)">How to fix:</b> ${esc(f.guidance.slice(0, 240))}</div>` : ""}</div></div>`).join("");
   host.innerHTML = `<div class="card remediate-card">
     <div class="remediate-head"><h3 style="margin:0">🛠️ Remediation</h3>
       <button class="btn" id="remRedo">Re-run remediation</button></div>
@@ -712,15 +726,31 @@ function drawRemediation(id, rep, isCode) {
 function accuracyPanel(a) {
   if (!a) return "";
   const t = a.tiers || {};
+  const c = a.confidence || {};
+  const score = a.scan_confidence ?? a.mean_confidence ?? 0;
+  const comp = c.components || {};
   const tiles = [["verified", "Verified", "v-verified"], ["likely", "Likely", "v-likely"], ["uncertain", "Needs review", "v-uncertain"], ["false_positive", "False positive", "v-fp"]];
+  const bandColor = score >= 80 ? "var(--ok)" : score >= 62 ? "var(--sev-medium)" : score >= 42 ? "var(--sev-low)" : "var(--fail)";
+  const modelLine = c.model
+    ? `<div class="acc-model"><span class="acc-model-tag">model</span> ${esc(c.model)}${c.model_trained ? "" : " · train on your confirm/dismiss feedback to sharpen it"}</div>`
+    : "";
+  const breakdown = comp.n_open ? `<div class="acc-breakdown">
+      <span title="Risk-weighted true-positive probability from the finding signals">signal view <b>${comp.signal_view ?? score}%</b></span>
+      ${comp.model_view != null ? `<span title="The trained logistic classifier's view, over open findings">learned model <b>${comp.model_view}%</b></span>` : ""}
+      <span title="Share of open findings corroborated by more than one independent tool">tool agreement <b>${c.agreement_pct ?? 0}%</b></span>
+      <span title="Spread of per-finding confidence (0 = unanimous, higher = mixed evidence)">spread <b>±${c.dispersion ?? 0}</b></span>
+      <span title="Open findings the score is computed over">based on <b>${comp.n_open}</b> open</span>
+    </div>` : "";
   return `<div class="card accuracy" style="margin-bottom:18px">
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
       <h3 style="margin:0">Accuracy &amp; confidence</h3>
-      <div class="acc-gauge"><div class="ring" style="--p:${a.mean_confidence}"><b>${a.mean_confidence}%</b></div><span class="muted">mean confidence</span></div>
+      <div class="acc-gauge"><div class="ring" style="--p:${score}; --c:${bandColor}"><b>${score}%</b></div><span class="muted">scan confidence${c.band ? " · " + esc(c.band) : ""}</span></div>
     </div>
     <div class="acc-tiles">${tiles.map(([k, label, cls]) => `<button class="acc-tile ${cls}" data-verdict="${k}"><b>${t[k] || 0}</b><small>${label}</small></button>`).join("")}</div>
-    <div class="muted" style="font-size:12.5px;margin-top:10px">${a.high_confidence_pct}% of open findings are high-confidence · ${a.reviewed} reviewed by you.
-      Each finding is scored from tool reliability, cross-tool agreement, exploit data and AI triage — open one to see why, and confirm or dismiss it.</div>
+    ${breakdown}
+    ${modelLine}
+    <div class="muted" style="font-size:12.5px;margin-top:10px">${c.method ? esc(c.method) : "Scored from tool reliability, cross-tool agreement, exploit data and AI triage."}
+      Open a finding to see its signals, and confirm or dismiss it to improve the model.</div>
   </div>`;
 }
 

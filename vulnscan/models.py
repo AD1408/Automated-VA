@@ -144,6 +144,7 @@ class ToolRun(BaseModel):
     duration_s: float = 0.0
     findings: int = 0
     artifacts: list[str] = Field(default_factory=list)
+    commands: list[str] = Field(default_factory=list)  # backend CLI commands executed (secrets redacted)
 
 
 class TargetKind(str, Enum):

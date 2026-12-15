@@ -9,6 +9,7 @@ the more you use it. Pure numpy — no heavy ML dependencies.
 from __future__ import annotations
 
 import json
+import math
 import re
 from functools import lru_cache
 from pathlib import Path
@@ -76,7 +77,8 @@ class LogisticModel:
     def proba(self, x: list[float]) -> float:
         xn = (np.asarray(x, dtype=float) - self.mean) / self.std
         z = float(xn @ self.w + self.b)
-        return 1.0 / (1.0 + np.exp(-z))
+        z = max(-60.0, min(60.0, z))  # clip to avoid exp overflow on extreme feature vectors
+        return 1.0 / (1.0 + math.exp(-z))
 
     def to_json(self) -> dict:
         return {"weights": self.w.tolist(), "bias": self.b, "mean": self.mean.tolist(),

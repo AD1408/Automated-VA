@@ -201,11 +201,22 @@ def accuracy_summary(findings: list[Finding]) -> dict:
     tiers = {"verified": 0, "likely": 0, "uncertain": 0, "false_positive": 0}
     for f in findings:
         tiers[f.verdict] = tiers.get(f.verdict, 0) + 1
-    scored = [f.confidence_score for f in findings]
     open_f = [f for f in findings if f.status == "open"]
+    # scan-level confidence comes from the ensemble model (risk-weighted over open findings),
+    # not a flat mean. `mean_confidence` is still returned (legacy flat average) for compatibility.
+    try:
+        from .ml.confidence import scan_confidence
+        conf = scan_confidence(findings)
+    except Exception:
+        scored = [f.confidence_score for f in findings]
+        m = round(sum(scored) / len(scored)) if scored else 0
+        conf = {"scan_confidence": m, "mean_confidence": m, "band": "", "model": "heuristic",
+                "method": "", "agreement_pct": 0, "dispersion": 0, "components": {"n_open": len(open_f)}}
     return {
         "tiers": tiers,
-        "mean_confidence": round(sum(scored) / len(scored)) if scored else 0,
+        "confidence": conf,                        # full model output
+        "scan_confidence": conf["scan_confidence"],  # headline (replaces the flat mean)
+        "mean_confidence": conf["mean_confidence"],  # legacy flat mean, kept for back-compat
         "high_confidence_pct": round(100 * sum(1 for f in open_f if f.confidence_score >= 80) / len(open_f)) if open_f else 0,
         "flagged_false_positives": tiers["false_positive"],
         "reviewed": sum(1 for f in findings if f.user_verdict),

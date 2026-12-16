@@ -590,7 +590,7 @@ async function renderResults(id) {
       <div class="flist" id="flist"></div>
     </div>
     <div class="card" style="margin-top:18px"><h3>Tool runs</h3>
-      <div class="muted" style="font-size:12.5px;margin:-4px 0 12px">Every scanner and the exact backend command it ran — click a tool with a ⌄ to see the commands (secrets are redacted).</div>
+      <div class="muted" style="font-size:12.5px;margin:-4px 0 12px">Every scanner and what it did in the backend — CLI tools show their exact command, HTTP/AI probes show the requests they sent. Click a tool with a ⌄ to expand (secrets are redacted).</div>
       <div class="tscroll"><table class="ttable"><tr><th>Tool</th><th>Status</th><th>Findings</th><th>Time</th><th>Notes</th></tr>
       ${result.tool_runs.slice().sort((a, b) => a.tool.localeCompare(b.tool)).map((t) => {
         const cmds = t.commands || [];
@@ -1112,7 +1112,9 @@ async function assistSubmit(e) {
   try {
     const r = await api("/api/chat", { method: "POST", json: { message: text, scan_id: assistScanId(), history: priorHistory }, timeoutMs: 200000 });
     clearTimeout(patience);
-    thinking.querySelector(".abody").innerHTML = md(r.answer) + (r.llm === false ? `<div class="muted" style="font-size:11px;margin-top:6px">No AI model configured — showing knowledge-base guidance.</div>` : r.sources && r.sources.length ? `<div class="asrc">sources: ${r.sources.slice(0, 4).map((x) => esc(x)).join(" · ")}</div>` : "");
+    thinking.querySelector(".abody").innerHTML = md(r.answer)
+      + (r.sources && r.sources.length ? `<div class="asrc">sources: ${r.sources.slice(0, 4).map((x) => esc(x)).join(" · ")}</div>` : "")
+      + (r.llm === false ? `<div class="muted" style="font-size:11px;margin-top:6px">Built-in assistant · enable a chattier AI with <code>LLM_PROVIDER</code> in <code>.env</code></div>` : "");
     assist.history.push({ role: "assistant", content: r.answer });
   } catch (err) {
     clearTimeout(patience);

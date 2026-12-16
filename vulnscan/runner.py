@@ -46,15 +46,21 @@ def display_command(cmd: list[str]) -> str:
     return " ".join(shlex.quote(a) for a in red)
 
 
-def record_command(cmd: list[str]) -> None:
-    """Report a command about to run to whatever sink the current scan thread installed."""
+def record_action(text: str) -> None:
+    """Report a backend action (a CLI command, or an HTTP request an in-process scanner makes)
+    to whatever sink the current scan thread installed, so the UI can show what's running."""
     sink = getattr(threading.current_thread(), "cmd_sink", None)
-    if sink is None:
+    if sink is None or not text:
         return
     try:
-        sink(display_command(cmd))
+        sink(str(text)[:300])
     except Exception:
         pass
+
+
+def record_command(cmd: list[str]) -> None:
+    """Report a command about to run to whatever sink the current scan thread installed."""
+    record_action(display_command(cmd))
 
 
 class ToolNotInstalled(Exception):

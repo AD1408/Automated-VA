@@ -41,6 +41,16 @@ class ScanContext:
         with self._lock:
             self.crawled_urls.update(u for u in urls if u)
 
+    def command(self, text: str) -> None:
+        """Report a backend operation this scanner is performing (an HTTP request, an API call,
+        an in-process analysis step) so it shows up in the live log + the Tool runs table — the
+        same place CLI commands appear. Subprocess commands are captured automatically."""
+        try:
+            from ..runner import record_action
+            record_action(text)
+        except Exception:
+            pass
+
 
 class Scanner:
     """Subclass and implement `run`. Raise ToolSkipped / ToolNotInstalled when appropriate."""

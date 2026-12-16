@@ -242,6 +242,21 @@ _PLACEHOLDER = _re.compile(
     r"(example|sample|dummy|placeholder|changeme|change-me|your[_-]?(key|token|secret|password)|"
     r"xxxx+|\byour\b|<[^>]+>|\.\.\.|redacted|test[_-]?key|foo|bar|replace[_-]?me|insert[_-]?here|"
     r"\bnull\b|\bnone\b|\btodo\b|aaaa+|0000+|1234+|abcd|secret_key_here)", _re.I)
+# generated / vendored / minified code: not hand-maintained, so SAST hits there aren't actionable
+_GENERATED_PATH = _re.compile(
+    r"(^|/)(vendor|vendored|third[_-]?party|node_modules|bower_components|dist|build|out|"
+    r"generated|gen|\.next|\.nuxt|\.svelte-kit|migrations?)/"
+    r"|\.(min|bundle|chunk)\.(js|css|mjs)$|\.generated\.|_pb2\.py$|\.pb\.go$|\.g\.dart$|\.designer\.cs$", _re.I)
+# docs / sample / lockfiles: a "secret" here is an example value or an integrity hash, not a live credential
+_DOC_OR_SAMPLE = _re.compile(
+    r"(^|/)(changelog|readme|license|notice|authors|contributing)"
+    r"|\.(md|markdown|rst|adoc|txt)$"
+    r"|\.(example|sample|dist|template|tpl|tmpl)$"
+    r"|\.env\.(example|sample|template|dist|local)$"
+    r"|(^|/)[^/]*\.lock$|package-lock\.json$|yarn\.lock$|poetry\.lock$|pipfile\.lock$|composer\.lock$", _re.I)
+# a value that really does look like a live, high-entropy credential — never auto-suppress these
+_REAL_SECRET = _re.compile(r"(sk-[A-Za-z0-9]{20}|ghp_[A-Za-z0-9]{20}|gh[oprsu]_[A-Za-z0-9]{20}|hf_[A-Za-z0-9]{20}"
+                           r"|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10}|AIza[A-Za-z0-9_\-]{20}|-----BEGIN)", _re.I)
 
 
 def heuristic_triage(findings: list[Finding], log=print) -> int:
@@ -275,6 +290,21 @@ def heuristic_triage(findings: list[Finding], log=print) -> int:
                 f.status = "likely_false_positive"
                 f.triage_note = f.triage_note or "Located in test/example/mock code, not the production path."
                 flagged += 1
+                continue
+        # generated / vendored / minified code is not hand-edited: SAST hits there aren't actionable
+        if file and _GENERATED_PATH.search("/" + file) and f.tool in ("semgrep", "bandit", "gitleaks", "nuclei"):
+            f.status = "likely_false_positive"
+            f.triage_note = f.triage_note or "In generated/vendored/minified code that isn't hand-maintained."
+            flagged += 1
+            continue
+        # a "secret" in docs / sample files / lockfiles is an example value or an integrity hash,
+        # unless the value itself looks like a real high-entropy credential
+        if f.category == "secret" and file and _DOC_OR_SAMPLE.search("/" + file):
+            if not _REAL_SECRET.search(f.evidence + " " + f.title):
+                f.status = "likely_false_positive"
+                f.triage_note = f.triage_note or "In documentation/sample/lockfile — an example value, not a live credential."
+                flagged += 1
+                continue
     if flagged:
         log(f"heuristic triage flagged {flagged} likely false positive(s) (placeholders / test code)")
     return flagged

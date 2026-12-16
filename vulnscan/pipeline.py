@@ -269,6 +269,11 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
                 if s.heavy:
                     heavy_lock.release()
             dur = round(time.time() - t0, 1)
+            # in-process / HTTP scanners don't shell out, so synthesise an activity line
+            # describing what they did — the backend-activity view is then never empty.
+            if not cmds and status == ToolStatus.ok:
+                how = "HTTP probing" if s.needs in ("web", "llm") else "in-process analysis"
+                _cmd_sink(f"({how}) {s.description or s.name}")
             th.cmd_sink = None  # type: ignore[attr-defined]
             tool_runs.append(ToolRun(tool=s.name, status=status, reason=reason, started_at=started, duration_s=dur,
                                      findings=len(out), commands=cmds))

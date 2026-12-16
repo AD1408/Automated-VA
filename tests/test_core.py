@@ -176,6 +176,18 @@ def test_heuristic_triage():
     heuristic_triage([fixture_dep, prod_dep])
     assert fixture_dep.status == "likely_false_positive"
     assert prod_dep.status == "open"
+    # generated/vendored/minified code and doc/sample/lockfile "secrets" are suppressed...
+    vendored = Finding(title="eval", tool="semgrep", category="code", severity=Severity.high, location=Location(file="vendor/x.js"))
+    minified = Finding(title="xss", tool="semgrep", category="code", severity=Severity.medium, location=Location(file="static/app.min.js"))
+    readme_sec = Finding(title="key", tool="gitleaks", category="secret", severity=Severity.high, evidence="token = your-token-here", location=Location(file="README.md"))
+    envex_sec = Finding(title="key", tool="gitleaks", category="secret", severity=Severity.high, evidence="API_KEY=", location=Location(file=".env.example"))
+    # ...but a REAL high-entropy credential is kept even in a README, and real prod code is kept
+    real_in_readme = Finding(title="key", tool="gitleaks", category="secret", severity=Severity.high, evidence="AKIAIOSFODNN7EXAMPLE1", location=Location(file="README.md"))
+    prod_code = Finding(title="sqli", tool="semgrep", category="code", severity=Severity.high, location=Location(file="app/views.py"))
+    heuristic_triage([vendored, minified, readme_sec, envex_sec, real_in_readme, prod_code])
+    assert vendored.status == "likely_false_positive" and minified.status == "likely_false_positive"
+    assert readme_sec.status == "likely_false_positive" and envex_sec.status == "likely_false_positive"
+    assert real_in_readme.status == "open" and prod_code.status == "open"
 
 
 def test_remediation_engine(tmp_path):
@@ -264,6 +276,37 @@ def test_learned_accuracy_model():
         "category": "code", "sources": ["semgrep"], "cve": [], "cvss": None, "epss": None, "kev": False,
         "evidence": "x", "title": "sqli", "location": {"file": "tests/test_x.py"}})
     assert tp > 0.8 and fp < 0.3
+
+
+def test_offline_assistant():
+    from vulnscan.assistant import offline_answer
+    result = {
+        "meta": {"target": "acme/app"},
+        "summary": {"risk": "high", "counts": {"critical": 1, "high": 1, "medium": 0, "low": 0, "info": 0},
+                    "accuracy": {"scan_confidence": 72, "flagged_false_positives": 1, "confidence": {"band": "Moderate"}}},
+        "audit": {"PCI DSS": {"score": 40, "posture": "weak", "gaps": 6, "total": 12}},
+        "findings": [
+            {"id": "a", "title": "SQL injection in login", "severity": "critical", "status": "open", "risk_score": 140,
+             "category": "code", "location": {"file": "auth.py", "line": 4}, "remediation": "Use parameterised queries.",
+             "cwe": ["CWE-89"], "owasp": ["A03:2025"], "owasp_llm": [], "snippet": "q = 'SELECT ...' + uid"},
+            {"id": "b", "title": "verbose banner", "severity": "info", "status": "likely_false_positive",
+             "verdict": "false_positive", "triage_note": "informational only", "category": "web",
+             "location": {"url": "http://t/"}, "cwe": [], "owasp": [], "owasp_llm": []},
+        ],
+    }
+    # summary mentions risk + counts
+    assert "HIGH" in offline_answer("give me a summary", result)[0]
+    # prioritise surfaces the critical with its fix
+    assert "SQL injection" in offline_answer("what should I fix first?", result)[0]
+    # false positives path finds the flagged one
+    assert "verbose banner" in offline_answer("which are false positives?", result)[0]
+    # compliance path reads the audit
+    assert "PCI DSS" in offline_answer("am I PCI compliant?", result)[0]
+    # named-finding explanation includes the fix + snippet
+    ans = offline_answer("explain the SQL injection in login and how to fix it", result)[0]
+    assert "parameterised" in ans and "CWE-89" in ans
+    # works with no scan at all (concept via KB)
+    assert offline_answer("what is cross-site scripting?", None)[0]
 
 
 def test_apply_single_finding(tmp_path):

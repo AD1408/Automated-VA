@@ -567,23 +567,23 @@ def chat(body: ChatBody):
     context_blocks = [f"[{c.source} / {c.heading}]\n{c.text}" for _, c in kb]
     context = "\n\n".join(context_blocks)
     scan_ctx = _scan_context(body.scan_id) if body.scan_id else ""
-    # If no model is configured, or it's configured but not actually ready, degrade gracefully
-    # to a knowledge-base answer plus a clear note — never a dead end.
+    # If no model is configured, or it's configured but not actually ready, answer with the built-in
+    # offline assistant (scan + knowledge base) — a real answer, never a dead end.
     if not llm.enabled or not status.get("ready"):
-        if context:
-            note = ""
-            if llm.enabled and not status.get("ready"):
-                hint = status.get("hint") or status.get("error") or "the model is still starting or downloading"
-                note = f"\n\n*(Answering from my knowledge base — the AI model isn't ready yet: {hint}.)*"
-            return {"answer": context + note, "llm": False, "sources": [c.heading for _, c in kb]}
+        from .assistant import offline_answer
+        result = None
+        if body.scan_id:
+            rp = _scan_dir(body.scan_id) / "result.json"
+            if rp.exists():
+                try:
+                    result = json.loads(rp.read_text())
+                except Exception:
+                    result = None
+        answer, sources = offline_answer(msg, result)
         if llm.enabled and not status.get("ready"):
-            hint = status.get("hint") or status.get("error") or ""
-            return {"answer": f"My AI model (`{status.get('model')}`) isn't ready yet — it may still be downloading. "
-                              f"{hint}\n\nTry again shortly, or ask me about a specific finding or framework and I'll "
-                              "answer from the knowledge base. You can check progress with `docker compose logs -f ollama-pull`.",
-                    "llm": False, "sources": []}
-        return {"answer": "I don't have an AI model configured right now. Set `LLM_PROVIDER` in `.env` "
-                          "(e.g. `ollama`) to enable me, then ask again.", "llm": False, "sources": []}
+            hint = status.get("hint") or status.get("error") or "it may still be downloading"
+            answer += f"\n\n*(Built-in assistant — the AI model `{status.get('model')}` isn't ready yet: {hint}.)*"
+        return {"answer": answer, "llm": False, "offline": True, "sources": sources}
     parts = []
     if scan_ctx:
         parts.append(f"CURRENT SCAN CONTEXT:\n{scan_ctx}")

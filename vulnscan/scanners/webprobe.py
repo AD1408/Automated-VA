@@ -117,13 +117,18 @@ class WebProbeScanner(Scanner):
         ensure_in_scope(ctx.base_url, ctx.settings)
         out: list[Finding] = []
         hdrs = dict(ctx.request.auth_headers)
+        base = ctx.base_url.rstrip("/")
         with httpx.Client(timeout=15, follow_redirects=True, verify=False, headers=hdrs) as c:  # nosec B501 - scanning a target
             # rate-limit-sensitive, high-value checks FIRST (fresh target)
+            ctx.command(f"POST {base}/<login paths> — SQL-injection auth-bypass payloads")
             out += self._login_bypass(ctx, c)
+            ctx.command(f"GET/POST {base}?<params> — SQLi / XSS / command-injection payloads")
             out += self._param_injection(ctx, c)
             if is_cancelled():
                 return out
+            ctx.command(f"GET {base}/<sensitive paths> — exposed .git/.env/backup/admin checks")
             out += self._exposures(ctx, c)
+            ctx.command(f"GET {base}/<crafted paths> — path-traversal / backup-leak checks")
             out += self._traversal(ctx, c)
         return out
 

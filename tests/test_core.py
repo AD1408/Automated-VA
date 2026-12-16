@@ -278,6 +278,20 @@ def test_learned_accuracy_model():
     assert tp > 0.8 and fp < 0.3
 
 
+def test_design_review_not_auto_false_positive():
+    from vulnscan.models import Finding, Location, Severity
+    from vulnscan.correlate import score_accuracy
+    # architectural design-review hypotheses must be 'needs review', never auto-dismissed as FP
+    f = Finding(title="[Design review] Missing Authentication on Job Endpoints", tool="llm_design_review",
+                category="design", severity=Severity.high, location=Location(file="app/main.py", line=81))
+    score_accuracy([f])
+    assert f.verdict == "uncertain" and f.status == "open" and f.confidence_score >= 30
+    # but a reviewer can still dismiss it, and that sticks
+    f.user_verdict = "dismissed"
+    score_accuracy([f])
+    assert f.verdict == "false_positive" and f.status == "likely_false_positive"
+
+
 def test_offline_assistant():
     from vulnscan.assistant import offline_answer
     result = {

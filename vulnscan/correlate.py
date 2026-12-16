@@ -170,19 +170,30 @@ def score_accuracy(findings: list[Finding]) -> None:
         except Exception:
             pass
 
+        # Design-review items are architectural hypotheses (missing auth, no rate limiting, weak
+        # access control, …). They are inherently unproven, but they are NOT false positives — a
+        # human should review them. So the scoring model may never auto-dismiss them; the worst it
+        # can do is 'needs review'. Only explicit AI/heuristic triage or a reviewer can mark them FP.
+        is_advisory = f.tool == "llm_design_review" or f.category == "design"
+
         # user feedback is authoritative
         if f.user_verdict == "confirmed":
             score, verdict = 100, "verified"; signals.insert(0, "confirmed by a reviewer")
         elif f.user_verdict == "dismissed":
             score, verdict = 0, "false_positive"; signals.insert(0, "dismissed by a reviewer")
         elif f.status == "likely_false_positive":
-            verdict = "false_positive"  # AI triage already judged it a likely FP
+            verdict = "false_positive"  # AI/heuristic triage already judged it a likely FP
         elif score >= 80:
             verdict = "verified"
         elif score >= 58:
             verdict = "likely"
         elif score >= 20:
             verdict = "uncertain"  # low confidence, but still a lead worth a human look
+        elif is_advisory:
+            # keep it out of the false-positive bucket: it's an advisory lead, not noise
+            verdict = "uncertain"
+            score = max(score, 30)
+            signals.append("advisory design-review item — flagged for human review, not auto-dismissed")
         else:
             verdict = "false_positive"
 

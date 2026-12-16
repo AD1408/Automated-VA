@@ -87,9 +87,21 @@ def _run_safely(scan_id: str, req: ScanRequest) -> None:
 
 
 # ------------------------------------------------------------------ meta
+def _ui_build() -> str:
+    """Content hash of the shipped UI — changes only when app.js/app.css/index.html change.
+    Lets you verify in one request whether the running container has the latest front-end
+    (unlike the version string, which only moves on release bumps)."""
+    h = hashlib.sha256()
+    for name in ("app.js", "app.css", "index.html"):
+        p = WEB_DIR / name
+        if p.exists():
+            h.update(p.read_bytes())
+    return h.hexdigest()[:12]
+
+
 @app.get("/api/health")
 def health():
-    return {"ok": True, "version": __version__, "llm": LLM(settings).status(),
+    return {"ok": True, "version": __version__, "ui_build": _ui_build(), "llm": LLM(settings).status(),
             "run_mode": os.environ.get("RUN_MODE", "thread")}
 
 

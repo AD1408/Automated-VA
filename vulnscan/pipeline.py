@@ -297,13 +297,15 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
         # ---------------------------------------------------------------- merge
         progress.stage("merge")
         # drop findings inside excluded paths (deliberately-vulnerable fixtures, vendored code, .vulnscanignore)
+        pre_exclude = len(findings)          # every signal the tools streamed (matches the live counter)
+        excluded_count = 0
         if ctx.source_dir:
             from .ingest import load_excludes, path_excluded
             excludes = load_excludes(ctx.source_dir)
-            before = len(findings)
             findings = [f for f in findings if not (f.location.file and path_excluded(f.location.file, excludes))]
-            if before != len(findings):
-                progress.log(f"excluded {before - len(findings)} finding(s) in ignored paths (fixtures/vendored/.vulnscanignore)")
+            excluded_count = pre_exclude - len(findings)
+            if excluded_count:
+                progress.log(f"excluded {excluded_count} finding(s) in ignored paths (fixtures/vendored/.vulnscanignore)")
         raw_count = len(findings)
         findings = merge(findings)
         enrich(findings, settings, progress.log)
@@ -331,9 +333,13 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
                 # remember where the ingested source lives so post-scan remediation can patch it
                 "source_dir": str(ctx.source_dir) if ctx.source_dir else None}
         summary_text = executive_summary(meta, findings, settings)
+        # how the raw tool output became the final finding list — so the live counter (raw)
+        # and the triaged counts below it read as one honest funnel, not a contradiction
+        funnel = {"raw_signals": pre_exclude, "excluded_paths": excluded_count,
+                  "deduped": max(0, raw_count - len(findings)), "findings": len(findings)}
         # ---------------------------------------------------------------- report
         progress.stage("report")
-        result = build_result(meta, ctx.recon, tool_runs, findings, summary_text)
+        result = build_result(meta, ctx.recon, tool_runs, findings, summary_text, funnel)
         (workdir / "result.json").write_text(json.dumps(result, indent=1, default=str))
         from .report.render import write_reports
         paths = write_reports(result, workdir)
@@ -410,7 +416,7 @@ def rescore_result(result: dict) -> dict:
     return result
 
 
-def build_result(meta, recon, tool_runs, findings, summary_text) -> dict:
+def build_result(meta, recon, tool_runs, findings, summary_text, funnel=None) -> dict:
     from .owasp import COVERAGE, OWASP_LLM_TOP10, OWASP_TOP10
     open_f = [f for f in findings if f.status == "open"]
     counts = {s.value: sum(1 for f in open_f if f.severity == s) for s in Severity}
@@ -429,6 +435,7 @@ def build_result(meta, recon, tool_runs, findings, summary_text) -> dict:
         "summary": {"counts": counts, "total_open": len(open_f), "likely_false_positives": len(findings) - len(open_f),
                     "risk": worst, "executive_summary": summary_text,
                     "tools_ok": sorted(ran_ok), "tools_total": len(tool_runs),
+                    "funnel": funnel or {},
                     "accuracy": accuracy_summary(findings)},
         "coverage": coverage,
         "audit": audit_report(findings, ran_ok),

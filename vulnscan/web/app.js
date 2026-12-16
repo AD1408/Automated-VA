@@ -521,6 +521,29 @@ function updateBlips(preview) {
 // ------------------------------------------------------------------ RESULTS
 let result = null, filt = { sev: new Set(), verdict: new Set(), q: "", tool: "", owasp: "", showFp: false };
 
+// Reconcile the raw live counter with the final triaged numbers so "68 then 5" reads as an
+// honest funnel (raw → minus fixtures/vendored → minus duplicates → minus false positives → shown),
+// never a contradiction. Older scans without a captured funnel just skip this card.
+function funnelHTML(s) {
+  const f = s.funnel || {};
+  const raw = f.raw_signals || 0;
+  if (!raw || raw === s.total_open) return "";
+  const steps = [{ n: raw, label: "raw signals", sub: "everything the scanners reported", cls: "fn-raw" }];
+  if (f.excluded_paths) steps.push({ n: -f.excluded_paths, label: "fixtures / vendored", sub: "ignored paths: bundled vulnerable samples, dependencies, .vulnscanignore", cls: "fn-cut" });
+  if (f.deduped) steps.push({ n: -f.deduped, label: "duplicates merged", sub: "same issue found by more than one tool", cls: "fn-cut" });
+  if (s.likely_false_positives) steps.push({ n: -s.likely_false_positives, label: "likely false positives", sub: "below triage confidence — tick “show false positives” to review", cls: "fn-cut" });
+  steps.push({ n: s.total_open, label: "shown findings", sub: "distinct, triaged issues", cls: "fn-final", eq: true });
+  return `<div class="card funnel-card">
+    <h3>How ${raw} raw signals became ${s.total_open} finding${s.total_open === 1 ? "" : "s"}</h3>
+    <div class="muted" style="font-size:12.5px;margin:-4px 0 14px">The live panel during a scan counts <b>raw</b> tool output — before de-duplication, filtering of test/vendored code, and false-positive triage. This is the full reconciliation, so the big number and the small number always add up.</div>
+    <div class="funnel">${steps.map((st, i) => `
+      <div class="fn-step ${st.cls}">
+        <b>${st.eq ? "" : (st.n < 0 ? "−" : "")}${Math.abs(st.n)}</b>
+        <span>${esc(st.label)}</span><small>${esc(st.sub)}</small>
+      </div>${i < steps.length - 1 ? `<div class="fn-arrow">${steps[i + 1].cls === "fn-final" ? "=" : "→"}</div>` : ""}`).join("")}</div>
+  </div>`;
+}
+
 async function renderResults(id) {
   result = await api(`/api/scans/${encodeURIComponent(id)}/result`);
   // Scan finished: collapse the live panel. Its counters are RAW (every finding the tools
@@ -565,6 +588,7 @@ async function renderResults(id) {
       </div>
     </div>
     <div class="stats">${SEVS.map((k) => `<div class="card stat clickable" data-sevtile="${k}" style="--c:var(--sev-${k})" title="Show ${k} findings"><b data-to="${c[k]}">0</b><small style="color:var(--sev-${k})">${k}</small></div>`).join("")}</div>
+    ${funnelHTML(s)}
     ${accuracyPanel(s.accuracy)}
     <div id="remedi"></div>
     <div class="card" style="margin-bottom:18px">

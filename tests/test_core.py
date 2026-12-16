@@ -82,6 +82,25 @@ def test_merge_dedupes_cross_tool():
     assert len(out) == 1 and out[0].severity == Severity.high and set(out[0].sources) == {"nmap", "openvas"}
 
 
+def test_result_funnel():
+    """build_result must record how raw tool output reconciles to the final findings,
+    so the live (raw) counter and the triaged counts never look contradictory."""
+    from vulnscan.models import ToolRun, ToolStatus
+    from vulnscan.pipeline import build_result
+    fs = [Finding(title="SQLi", tool="semgrep", severity=Severity.high, category="code",
+                  location=Location(file="app/main.py", line=10), description="x")]
+    tr = [ToolRun(tool="semgrep", status=ToolStatus.ok, findings=40)]
+    funnel = {"raw_signals": 44, "excluded_paths": 40, "deduped": 3, "findings": 1}
+    r = build_result({"scan_id": "t", "kind": "repo"}, {}, tr, fs, "s", funnel)
+    assert r["summary"]["funnel"] == funnel
+    # funnel must balance: raw − excluded − deduped == distinct findings
+    f = r["summary"]["funnel"]
+    assert f["raw_signals"] - f["excluded_paths"] - f["deduped"] == f["findings"]
+    # older scans with no funnel captured still build cleanly
+    r2 = build_result({"scan_id": "t", "kind": "url"}, {}, [], [], "s")
+    assert r2["summary"]["funnel"] == {}
+
+
 def test_recon_fixture():
     r = fingerprint_code(FIX / "vulnapp")
     assert "python" in r["languages"]

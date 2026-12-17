@@ -121,7 +121,8 @@ class Finding(BaseModel):
             key = "|".join(str(x) for x in (
                 self.rule_id or self.title.lower(), loc.file, loc.line,
                 (loc.url or "").split("?")[0], loc.param, loc.host, loc.port, loc.component))
-        return hashlib.sha1(key.encode(), usedforsecurity=False).hexdigest()[:16]
+        # sha1 here is a content fingerprint for de-duplicating findings, not a security hash
+        return hashlib.sha1(key.encode(), usedforsecurity=False).hexdigest()[:16]  # nosemgrep
 
     def clip(self, n: int = 2000) -> "Finding":
         if len(self.evidence) > n:

@@ -15,8 +15,10 @@ SEV_COLORS = {"critical": "#b42318", "high": "#d9480f", "medium": "#b08800", "lo
 
 
 def _env() -> Environment:
-    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=select_autoescape(["html", "j2"]))
-    env.filters["md"] = lambda s: Markup(md.markdown(str(s or ""), extensions=["fenced_code"]))  # nosec B704 - renders only trusted first-party knowledge-base markdown
+    # autoescape is explicitly enabled, so this is not the "raw jinja2 / XSS" pattern scanners warn about
+    env = Environment(loader=FileSystemLoader(TEMPLATES), autoescape=select_autoescape(["html", "j2"]))  # nosemgrep
+    # Markdown rendered here is first-party knowledge-base content only (never user/scan input), so HTML is intentionally allowed
+    env.filters["md"] = lambda s: Markup(md.markdown(str(s or ""), extensions=["fenced_code"]))  # nosec B704  # nosemgrep
     return env
 
 

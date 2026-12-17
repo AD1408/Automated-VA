@@ -22,6 +22,32 @@ def _rel(path: str, root: Path | None) -> str:
     return path
 
 
+def _scan_excludes(ctx) -> tuple[list[str], list[str]]:
+    """The ignore list (.vulnscanignore + built-in defaults), as (dir-paths, bare-names).
+
+    The merge stage already drops findings inside these paths, but that happens *after*
+    every scanner has walked them — so a deliberately-vulnerable test fixture still makes
+    grype report dozens of CVEs and inflates the live counter. Feeding the same list to
+    each scanner up front means fixtures, vendored code and demo targets are never scanned
+    as if they were the project's own code (and big SCA scans skip them, saving time)."""
+    if not getattr(ctx, "source_dir", None):
+        return [], []
+    from ..ingest import load_excludes
+    dirs: list[str] = []
+    names: list[str] = []
+    for p in load_excludes(ctx.source_dir):
+        p = p.strip().replace("\\", "/").strip("/")
+        if not p or p.startswith("#"):
+            continue
+        p = p.replace("**/", "").replace("/**", "")   # reduce a glob to a concrete path
+        if p and p not in dirs:
+            dirs.append(p)
+        base = p.split("/")[-1]
+        if base and base not in names:
+            names.append(base)
+    return dirs, names
+
+
 # ----------------------------------------------------------------- Semgrep
 def parse_semgrep(data: dict, root: Path | None = None) -> list[Finding]:
     out = []
@@ -60,8 +86,9 @@ class SemgrepScanner(Scanner):
         out = ctx.artifact("semgrep.json")
         local_rules = str(RULES_DIR / "ai-security.yml")
         registry = ["p/default", "p/owasp-top-ten"] if ctx.profile != "quick" else ["p/default"]
+        excl = [x for n in _scan_excludes(ctx)[1] for x in ("--exclude", n)]
         base = [exe, "scan", "--json", "--output", str(out), "--metrics", "off", "--quiet",
-                "--timeout", "30", "--max-target-bytes", "2000000", "--jobs", "2"]
+                "--timeout", "30", "--max-target-bytes", "2000000", "--jobs", "2", *excl]
         cmd = base + [x for c in registry for x in ("--config", c)] + ["--config", local_rules, str(ctx.source_dir)]
         try:
             run(cmd, ctx.settings.tool_timeout, ok_codes=(0, 1))
@@ -103,8 +130,9 @@ class BanditScanner(Scanner):
     def run(self, ctx):
         exe = require("bandit")
         out = ctx.artifact("bandit.json")
+        xdirs = list(dict.fromkeys(["node_modules", ".venv", "venv", "tests", "test", *_scan_excludes(ctx)[1]]))
         cmd = [exe, "-r", str(ctx.source_dir), "-f", "json", "-o", str(out), "-q",
-               "-x", ",".join(f"*/{d}/*" for d in ("node_modules", ".venv", "venv", "tests", "test"))]
+               "-x", ",".join(f"*/{d}/*" for d in xdirs)]
         pyproject = ctx.source_dir / "pyproject.toml"
         if pyproject.exists() and "[tool.bandit]" in pyproject.read_text(errors="ignore"):
             cmd += ["-c", str(pyproject)]  # honour the project's own bandit config (skips, excludes)
@@ -141,6 +169,19 @@ class GitleaksScanner(Scanner):
         out = ctx.artifact("gitleaks.json")
         cmd = [exe, "detect", "--source", str(ctx.source_dir), "--report-format", "json", "--report-path", str(out),
                "--redact", "--no-banner", "--exit-code", "0"]
+        proj_cfg = ctx.source_dir / ".gitleaks.toml"
+        if proj_cfg.exists():
+            cmd += ["--config", str(proj_cfg)]  # honour the project's own gitleaks config
+        else:
+            dirs = _scan_excludes(ctx)[0]
+            if dirs:  # don't report example keys in fixtures / vendored / demo code
+                import re as _re
+                cfg = ctx.artifact("gitleaks-config.toml")
+                paths = ", ".join("'''(^|/)%s/'''" % _re.escape(d) for d in dirs)
+                cfg.write_text('[extend]\nuseDefault = true\n\n[allowlist]\n'
+                               'description = "VulnScan ignore paths (fixtures, vendored, demo)"\n'
+                               f"paths = [{paths}]\n")
+                cmd += ["--config", str(cfg)]
         if not (ctx.source_dir / ".git").exists():
             cmd.append("--no-git")
         run(cmd, ctx.settings.tool_timeout)
@@ -184,7 +225,9 @@ class GrypeScanner(Scanner):
     def run(self, ctx):
         syft, grype = require("syft"), require("grype")
         sbom = ctx.artifact("sbom.cdx.json")
-        run([syft, f"dir:{ctx.source_dir}", "-o", f"cyclonedx-json={sbom}", "-q"], ctx.settings.tool_timeout)
+        # don't catalog deliberately-vulnerable fixtures / vendored / demo code as dependencies
+        sexcl = [x for d in _scan_excludes(ctx)[0] for x in ("--exclude", f"./{d}/**")]
+        run([syft, f"dir:{ctx.source_dir}", "-o", f"cyclonedx-json={sbom}", "-q", *sexcl], ctx.settings.tool_timeout)
         out = ctx.artifact("grype.json")
         try:
             run([grype, f"sbom:{sbom}", "-o", "json", "--file", str(out)], ctx.settings.tool_timeout)
@@ -194,9 +237,10 @@ class GrypeScanner(Scanner):
             ctx.log(f"grype failed ({str(e)[-200:]}); falling back to trivy vulnerability scan")
             trivy = require("trivy")
             tout = ctx.artifact("trivy-vulns.json")
+            tskip = [x for d in _scan_excludes(ctx)[0] for x in ("--skip-dirs", d)]
             try:
                 run([trivy, "fs", "--scanners", "vuln", "--format", "json", "--output", str(tout), "--quiet",
-                     str(ctx.source_dir)], ctx.settings.tool_timeout)
+                     *tskip, str(ctx.source_dir)], ctx.settings.tool_timeout)
             except RuntimeError as e2:
                 raise RuntimeError("could not download a vulnerability database (grype: toolbox-data.anchore.io, "
                                    f"trivy: mirror.gcr.io/ghcr.io). Check internet access. {str(e2)[-200:]}") from e2
@@ -257,6 +301,8 @@ class TrivyScanner(Scanner):
         exe = require("trivy")
         out = ctx.artifact("trivy.json")
         cmd = [exe, "fs", "--scanners", "misconfig", "--format", "json", "--output", str(out), "--quiet"]
+        for d in _scan_excludes(ctx)[0]:
+            cmd += ["--skip-dirs", d]
         ignore = ctx.source_dir / ".trivyignore"
         if ignore.exists():  # honour the scanned project's own trivy ignore list
             cmd += ["--ignorefile", str(ignore)]

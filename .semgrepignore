@@ -1,0 +1,7 @@
+# Paths semgrep (and other SAST tools) should not scan in this repo.
+# These are deliberately-vulnerable test fixtures / demo targets, not the tool's own code.
+tests/
+demo/
+node_modules/
+.venv/
+venv/

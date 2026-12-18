@@ -215,8 +215,10 @@ class NucleiScanner(Scanner):
 NIKTO_PATH = re.compile(r"^/[^:\s]*:\s*")
 
 
-def parse_nikto(data) -> list[Finding]:
-    """Group repeated messages. Large groups usually mean the app answers 200 for every path (SPA catch-all)."""
+def parse_nikto(data, spa: bool = False) -> list[Finding]:
+    """Group repeated messages. Large groups usually mean the app answers 200 for every path (SPA catch-all).
+    When `spa` is set (the server returned 200 for a random non-existent path), nikto's "file/dir found"
+    results are unreliable, so they are capped to low confidence / info and flagged for manual verification."""
     groups: dict[str, list[tuple[str, dict]]] = {}
     hosts = data if isinstance(data, list) else [data]
     for h in hosts:
@@ -238,10 +240,14 @@ def parse_nikto(data) -> list[Finding]:
         if many:
             desc += (f"\n\nReported for {len(items)} paths. When a web app returns HTTP 200 for every path "
                      "(single-page apps do), this is usually a false positive - verify a few manually.")
+        elif spa:
+            desc += ("\n\nThis target returns HTTP 200 for non-existent paths (single-page app), so nikto's "
+                     "'found' result does not prove the file/endpoint actually exists — verify manually.")
+        soft = many or spa  # unreliable on a 200-for-everything app
         out.append(Finding(
             title=key[:140] + (f" ({len(items)} paths)" if len(items) > 1 else ""),
-            severity=Severity.info if many and sev == Severity.low else sev,
-            confidence=Confidence.low if many else Confidence.medium, tool="nikto", rule_id=str(v.get("id", "")),
+            severity=Severity.info if soft and sev == Severity.low else sev,
+            confidence=Confidence.low if soft else Confidence.medium, tool="nikto", rule_id=str(v.get("id", "")),
             category="web", description=desc, references=[refs] if isinstance(refs, str) and refs else [],
             evidence="\n".join(u for u in urls[:15]) if len(urls) > 1 else "",
             location=Location(url=url, method=v.get("method")),
@@ -269,7 +275,19 @@ class NiktoScanner(Scanner):
             data = json.loads(text)
         except json.JSONDecodeError:
             data = json.loads(text.rstrip().rstrip(",") + "]") if text.lstrip().startswith("[") else {}
-        return parse_nikto(data)
+        return parse_nikto(data, spa=_returns_200_for_anything(ctx.base_url))
+
+
+def _returns_200_for_anything(base_url: str) -> bool:
+    """A single-page app serves its index (HTTP 200) for any path, so 'file found' scans are
+    unreliable. Probe a random path that cannot exist; if it still returns 200, it's a catch-all."""
+    import secrets
+    probe = base_url.rstrip("/") + "/vulnscan-nope-" + secrets.token_hex(8) + ".txt"
+    try:
+        r = httpx.get(probe, timeout=10, follow_redirects=True, verify=False)  # nosec B501 - reachability probe only
+        return r.status_code == 200
+    except httpx.HTTPError:
+        return False
 
 
 # ============================================================ OWASP ZAP
@@ -440,7 +458,10 @@ class SqlmapScanner(Scanner):
         results = ctx.artifact("sqlmap-results.csv")
         candidates = [u for u in pick_injection_candidates(ctx.crawled_urls, 40 if ctx.profile == "full" else 15)
                       if urlparse(u).hostname == ctx.host]
-        common = ["--batch", "--level", "1", "--risk", "1", "--smart", "--threads", "4", "--timeout", "15",
+        # level/risk 1 misses many parameters; 2/2 (3/2 on a full scan) catches the common injection
+        # points (e.g. the Juice Shop product-search `q`) without the runtime blow-up of level 5.
+        level, risk = ("3", "2") if ctx.profile == "full" else ("2", "2")
+        common = ["--batch", "--level", level, "--risk", risk, "--smart", "--threads", "4", "--timeout", "15",
                   "--retries", "1", "--output-dir", str(outdir), "--results-file", str(results), "--disable-coloring"]
         for k, v in ctx.request.auth_headers.items():
             common += ["--headers", f"{k}: {v}"]
@@ -451,7 +472,31 @@ class SqlmapScanner(Scanner):
         else:
             cmd = [exe, "-u", ctx.base_url, "--crawl", "2", "--forms", *common]
         run(cmd, ctx.settings.tool_timeout, ok_codes=None)
+        # Also test the JSON login body directly: the classic auth-bypass SQLi (e.g. Juice Shop's
+        # email field) is a JSON POST that crawl/forms mode never reaches, so sqlmap otherwise misses it.
+        login_ep = _find_login_endpoint(ctx.base_url)
+        if login_ep:
+            run([exe, "-u", login_ep, "--data", '{"email":"a@a.test","password":"x"}',
+                 "--headers", "Content-Type: application/json", *common], ctx.settings.tool_timeout, ok_codes=None)
         return parse_sqlmap_csv(results.read_text()) if results.exists() else []
+
+
+_LOGIN_PATHS = ["/rest/user/login", "/api/login", "/login", "/api/auth/login", "/user/login", "/auth/login"]
+
+
+def _find_login_endpoint(base_url: str) -> str | None:
+    """Return the first login endpoint that exists (a POST gets something other than 404), so sqlmap
+    can be pointed straight at its JSON body."""
+    for p in _LOGIN_PATHS:
+        url = base_url.rstrip("/") + p
+        try:
+            r = httpx.post(url, json={"email": "a@a.test", "password": "x"}, timeout=10,
+                           follow_redirects=True, verify=False)  # nosec B501 - reachability probe
+            if r.status_code != 404:
+                return url
+        except httpx.HTTPError:
+            continue
+    return None
 
 
 # ============================================================ testssl.sh

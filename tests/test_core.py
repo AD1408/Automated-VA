@@ -82,6 +82,57 @@ def test_merge_dedupes_cross_tool():
     assert len(out) == 1 and out[0].severity == Severity.high and set(out[0].sources) == {"nmap", "openvas"}
 
 
+def test_merge_collapses_sitewide_header_issues():
+    """A missing CSP (or CORS, cross-domain JS...) is one site-wide issue even when a crawler
+    reports it once per page, and even under different tool titles. But the same class on a
+    *different host* must stay separate."""
+    base = "https://shop.test"
+    csp_a = Finding(title="Content Security Policy (CSP) Header Not Set", tool="zap",
+                    severity=Severity.medium, location=Location(url=f"{base}/"))
+    csp_b = Finding(title="CSP: Failure to Define Directive with No Fallback", tool="nuclei",
+                    severity=Severity.low, location=Location(url=f"{base}/products"))
+    csp_other = csp_a.model_copy(update={"location": Location(url="https://other.test/"), "sources": []})
+    out = merge([csp_a, csp_b, csp_other])
+    csps = [f for f in out if "csp" in f.title.lower() or "security policy" in f.title.lower()]
+    assert len(csps) == 2  # one per host, pages collapsed
+    collapsed = next(f for f in csps if "shop.test" in (f.location.url or ""))
+    assert set(collapsed.sources) == {"zap", "nuclei"}
+
+
+def test_merge_collapses_ftp_directory():
+    """/ftp reported three times (once per file found) is one directory-exposure issue."""
+    fs = [Finding(title=f"File readable via /ftp directory (/ftp/{n})", tool="webprobe",
+                  severity=Severity.info, location=Location(url=f"https://shop.test/ftp/{n}"))
+          for n in ("legal.md", "package.json.bak", "coupons_2013.md.bak")]
+    out = merge(fs)
+    assert len([f for f in out if "/ftp" in f.title]) == 1
+
+
+def test_tool_self_findings_suppressed():
+    """'ZAP is Out of Date' describes the scanner, not the target — must not be a reported vuln."""
+    from vulnscan.correlate import heuristic_triage
+    f = Finding(title="The OWASP ZAP version is out of date", tool="zap", severity=Severity.low,
+                location=Location(url="https://shop.test/"))
+    heuristic_triage([f], log=lambda *a, **k: None)
+    assert f.status == "likely_false_positive"
+
+
+def test_clickjacking_on_api_endpoint_suppressed():
+    from vulnscan.correlate import heuristic_triage
+    f = Finding(title="Missing Anti-clickjacking Header", tool="zap", severity=Severity.medium,
+                location=Location(url="https://shop.test/socket.io/?EIO=4&transport=polling"))
+    heuristic_triage([f], log=lambda *a, **k: None)
+    assert f.status == "likely_false_positive"
+
+
+def test_guidance_requires_exact_id_match():
+    """Guidance is attached only on an exact CWE/OWASP/LLM id match — never by fuzzy similarity,
+    so a finding whose ids have no KB page gets nothing rather than wrong advice."""
+    kb = get_kb()
+    f = Finding(title="Some obscure thing", tool="t", cwe=["CWE-99999"], owasp=["A99:2025"])
+    assert kb.for_finding(f) == []
+
+
 def test_result_funnel():
     """build_result must record how raw tool output reconciles to the final findings,
     so the live (raw) counter and the triaged counts never look contradictory."""

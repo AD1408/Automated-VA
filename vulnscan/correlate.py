@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -16,8 +18,69 @@ from .rag import get_kb, guidance_text
 CONF_RANK = {"high": 2, "medium": 1, "low": 0}
 
 
+def _fold(cur: Finding, f: Finding) -> None:
+    """Fold finding f into cur: keep the worst severity/confidence, union identifiers and sources."""
+    if f.severity.rank > cur.severity.rank:
+        cur.severity = f.severity
+    if CONF_RANK[f.confidence.value] > CONF_RANK[cur.confidence.value]:
+        cur.confidence = f.confidence
+    for attr in ("cve", "cwe", "owasp", "owasp_llm", "references", "sources"):
+        vals = getattr(cur, attr)
+        for v in getattr(f, attr):
+            if v not in vals:
+                vals.append(v)
+    cur.remediation = cur.remediation or f.remediation
+    cur.description = cur.description or f.description
+
+
+# Canonical issue types: the SAME web finding is reported by several tools under different
+# rule_ids and titles (so their fingerprints differ and the first merge pass misses them).
+# We collapse these known classes by (type, location) in a second pass. Only well-understood
+# hygiene findings are listed, so distinct issues that merely share a CWE are never merged.
+_CANON_TYPES: list[tuple] = [
+    (re.compile(r"content.security.policy|\bcsp\b", re.I), "missing-csp"),
+    (re.compile(r"cross.?domain.*(javascript|script|\bjs\b)\s*(inclusion|source)|cross-domain js", re.I), "cross-domain-js"),
+    (re.compile(r"cross.origin resource sharing|access.control.allow.origin|\bcors\b", re.I), "cors-misconfig"),
+    (re.compile(r"anti.?clickjack|x.frame.options|frame.?ancestors|clickjack", re.I), "clickjacking"),
+    (re.compile(r"strict.transport.security|\bhsts\b", re.I), "missing-hsts"),
+    (re.compile(r"x.content.type.options|mime.?sniff", re.I), "missing-content-type-options"),
+    (re.compile(r"cookie.*(httponly|secure|samesite)|\bhttponly\b|\bsamesite\b", re.I), "cookie-flags"),
+    (re.compile(r"cache.?control|retrieved from cache|\bstorable\b", re.I), "cache-control"),
+    (re.compile(r"(^|[^a-z])/ftp\b|ftp (folder|directory|server)", re.I), "ftp-directory"),
+    (re.compile(r"\bswagger\b|api.?docs|openapi", re.I), "api-docs"),
+    (re.compile(r"prometheus|/metrics\b|metrics endpoint", re.I), "metrics-endpoint"),
+    (re.compile(r"server.?status", re.I), "server-status"),
+]
+# Host-level issues: collapse per host, not per URL. Response headers / cookies are reported once
+# per page crawled; a browsable /ftp directory is one exposure however many files are listed in it.
+_SITEWIDE = {"missing-csp", "cross-domain-js", "cors-misconfig", "clickjacking", "missing-hsts",
+             "missing-content-type-options", "cookie-flags", "cache-control", "ftp-directory"}
+
+
+def _canonical_type(f: Finding) -> str:
+    blob = f"{f.title} {f.rule_id}"
+    for rx, name in _CANON_TYPES:
+        if rx.search(blob):
+            return name
+    return ""
+
+
+def _location_key(f: Finding, sitewide: bool) -> str:
+    loc = f.location
+    if loc.url:
+        p = urlsplit(loc.url)
+        return ("host:" + p.netloc) if sitewide else ("u:" + f"{p.scheme}://{p.netloc}{p.path}".rstrip("/"))
+    if loc.file:
+        return "f:" + str(loc.file)
+    if loc.host:
+        return f"h:{loc.host}:{loc.port or ''}"
+    return ""
+
+
 def merge(findings: list[Finding]) -> list[Finding]:
-    """De-duplicate by fingerprint; also fold identical CVEs on the same host:port reported by different tools."""
+    """De-duplicate findings. Pass 1: fold exact fingerprint matches (same tool/rule/location,
+    and identical CVEs across tools). Pass 2: collapse the same well-known web issue reported by
+    different tools under different rule_ids/titles (CSP, CORS, cross-domain JS, /ftp, ...)."""
     by_fp: dict[str, Finding] = {}
     for f in findings:
         f = map_finding(f.clip())
@@ -26,20 +89,21 @@ def merge(findings: list[Finding]) -> list[Finding]:
         fp = f.fingerprint
         if fp not in by_fp:
             by_fp[fp] = f
-            continue
-        cur = by_fp[fp]
-        if f.severity.rank > cur.severity.rank:
-            cur.severity = f.severity
-        if CONF_RANK[f.confidence.value] > CONF_RANK[cur.confidence.value]:
-            cur.confidence = f.confidence
-        for attr in ("cve", "cwe", "owasp", "owasp_llm", "references", "sources"):
-            vals = getattr(cur, attr)
-            for v in getattr(f, attr):
-                if v not in vals:
-                    vals.append(v)
-        cur.remediation = cur.remediation or f.remediation
-        cur.description = cur.description or f.description
-    merged = list(by_fp.values())
+        else:
+            _fold(by_fp[fp], f)
+    # ---- pass 2: collapse the same issue class reported by multiple tools ----
+    kept: dict[tuple, Finding] = {}
+    merged: list[Finding] = []
+    for f in by_fp.values():
+        ct = _canonical_type(f)
+        lk = _location_key(f, sitewide=ct in _SITEWIDE) if ct else ""
+        if ct and lk:
+            key = (ct, lk)
+            if key in kept:
+                _fold(kept[key], f)
+                continue
+            kept[key] = f
+        merged.append(f)
     # Cross-tool confirmation raises confidence
     for f in merged:
         if len(set(f.sources)) > 1 and f.confidence != Confidence.high:
@@ -268,6 +332,12 @@ _DOC_OR_SAMPLE = _re.compile(
 # a value that really does look like a live, high-entropy credential — never auto-suppress these
 _REAL_SECRET = _re.compile(r"(sk-[A-Za-z0-9]{20}|ghp_[A-Za-z0-9]{20}|gh[oprsu]_[A-Za-z0-9]{20}|hf_[A-Za-z0-9]{20}"
                            r"|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10}|AIza[A-Za-z0-9_\-]{20}|-----BEGIN)", _re.I)
+# findings about the scanner's OWN tooling (e.g. "ZAP is out of date") describe the scanner, not
+# the scanned target, and must never be reported as the target's vulnerabilities
+_TOOL_SELF = _re.compile(
+    r"\b(owasp\s+zap|zap|nuclei|nikto|sqlmap|openvas|semgrep|bandit|grype|trivy|syft|gitleaks)\b"
+    r"[^.\n]{0,40}\b(out[\s-]?of[\s-]?date|outdated|needs?\s+updat|update\s+available|newer?\s+version|is\s+old)\b",
+    _re.I)
 
 
 def heuristic_triage(findings: list[Finding], log=print) -> int:
@@ -276,6 +346,21 @@ def heuristic_triage(findings: list[Finding], log=print) -> int:
     flagged = 0
     for f in findings:
         if f.user_verdict:  # never override a human decision
+            continue
+        # findings about the scanner's own tooling ("ZAP is out of date") are not the target's bugs
+        if _TOOL_SELF.search(f.title + " " + (f.description or "")):
+            f.status = "likely_false_positive"
+            f.triage_note = f.triage_note or "Describes the scanner's own tooling, not the scanned target."
+            flagged += 1
+            continue
+        # clickjacking / X-Frame-Options on non-page endpoints (websocket/polling, API, JSON) is a
+        # false positive — those responses are never rendered in a frame
+        url_l = (f.location.url or "").lower()
+        if _re.search(r"clickjack|x.frame.options|frame.?ancestors", (f.title + " " + (f.description or "")).lower()) \
+                and _re.search(r"/socket\.io/|/sockjs|transport=polling|/api/|\.json(\?|$)", url_l):
+            f.status = "likely_false_positive"
+            f.triage_note = f.triage_note or "Clickjacking flag on a non-HTML endpoint (websocket/API) — not framed, not exploitable."
+            flagged += 1
             continue
         file = f.location.file or ""
         # placeholder / example secrets are the #1 false positive

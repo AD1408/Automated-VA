@@ -41,7 +41,7 @@ XSS_PAYLOAD = f"{XSS_MARK}<svg/onload=alert(1)>"
 EXPOSURES = [
     ("/ftp/", re.compile(r"(listing directory|Index of|\.md|\.pdf|\.bak|acquisitions|legal\.md|href=)", re.I), "Exposed file server directory (/ftp)", Severity.high, ["CWE-548", "CWE-552"], "A01:2025"),
     ("/ftp/acquisitions.md", re.compile(r"(confidential|acquisition|do not distribute)", re.I), "Confidential document exposed (/ftp/acquisitions.md)", Severity.high, ["CWE-200", "CWE-552"], "A01:2025"),
-    ("/ftp/legal.md", re.compile(r"(Legal|Lorem|confidential|License|^#\s)", re.I | re.M), "Confidential document exposed (/ftp/legal.md)", Severity.medium, ["CWE-200"], "A01:2025"),
+    ("/ftp/legal.md", re.compile(r"(Legal|Lorem|confidential|License|^#\s)", re.I | re.M), "File readable via /ftp directory (/ftp/legal.md)", Severity.info, ["CWE-548"], "A01:2025"),
     ("/encryptionkeys/", re.compile(r"(listing directory|\.key|href=|Index of)", re.I), "Exposed encryption keys directory (/encryptionkeys)", Severity.high, ["CWE-312", "CWE-522"], "A04:2025"),
     ("/metrics", re.compile(r"(# HELP|# TYPE|process_cpu|nodejs_|http_request)", re.I), "Prometheus metrics endpoint exposed", Severity.medium, ["CWE-200"], "A02:2025"),
     ("/api-docs", re.compile(r"(swagger|openapi|\"paths\"\s*:)", re.I), "API documentation / Swagger exposed", Severity.low, ["CWE-200"], "A02:2025"),
@@ -50,10 +50,12 @@ EXPOSURES = [
     ("/server-status", re.compile(r"Apache Server Status"), "Apache server-status exposed", Severity.medium, ["CWE-200"], "A02:2025"),
     ("/.well-known/security.txt", re.compile(r"Contact:"), "security.txt present (informational)", Severity.info, [], "A02:2025"),
 ]
-# Path traversal / backup-file leaks confirmed by raw-path request (e.g. Poison Null Byte).
+# Null-byte injection: a %00 bypasses the server's .md/.pdf extension allow-list and serves the
+# real backup file. This is null-byte / improper-null-termination (CWE-158), NOT directory
+# traversal (CWE-22) — the path doesn't climb directories, it defeats the file-type check.
 TRAVERSAL = [
-    ("/ftp/package.json.bak%2500.md", re.compile(r"\"(dependencies|name)\"\s*:"), "Path traversal exposes backup file (Null Byte)", ["CWE-22", "CWE-552"]),
-    ("/ftp/coupons_2013.md.bak%2500.md", re.compile(r"\w{6,}"), "Path traversal exposes backup coupon file (Null Byte)", ["CWE-22", "CWE-552"]),
+    ("/ftp/package.json.bak%2500.md", re.compile(r"\"(dependencies|name)\"\s*:"), "Null-byte bypasses file-type filter, exposing backup file", ["CWE-158", "CWE-552"]),
+    ("/ftp/coupons_2013.md.bak%2500.md", re.compile(r"\w{6,}"), "Null-byte bypasses file-type filter, exposing backup coupon file", ["CWE-158", "CWE-552"]),
 ]
 
 

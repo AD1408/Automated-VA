@@ -54,19 +54,21 @@ class KnowledgeBase:
         return [(s, c) for s, c in ranked[:k] if s > 0]
 
     def for_finding(self, f: Finding, k: int = 2) -> list[Chunk]:
-        exact = []
-        keys = f.cwe + f.owasp + f.owasp_llm
-        for key in keys:
+        """Match guidance to a finding by its EXACT CWE / OWASP identifiers only.
+
+        A previous version fell back to loose BM25 text-similarity whenever it had fewer
+        than k exact hits, which produced wrong guidance (SQLi advice attached to a
+        robots.txt finding, LLM07 prompt-leakage attached to a CORS finding, etc.).
+        Guidance must be correct or absent, so we attach nothing when no identifier matches."""
+        exact: list[Chunk] = []
+        for key in f.cwe + f.owasp + f.owasp_llm:
+            ku = key.upper()
             for c in self.chunks:
-                if c.heading.upper().startswith(key.upper()) or c.heading.upper().startswith(key.upper() + " "):
-                    if c not in exact:
-                        exact.append(c)
-        if len(exact) >= k:
-            return exact[:k]
-        query = " ".join([f.title, f.category, *keys, f.description[:300]])
-        for _, c in self.search(query, k + 2):
-            if c not in exact:
-                exact.append(c)
+                hu = c.heading.upper()
+                # exact id, or id followed by a separator so "A01" can't match "A010", "CWE-89" can't match "CWE-894"
+                if (hu == ku or hu.startswith(ku + " ") or hu.startswith(ku + ":") or hu.startswith(ku + "-")) \
+                        and c not in exact:
+                    exact.append(c)
         return exact[:k]
 
 

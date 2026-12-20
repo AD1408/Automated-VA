@@ -43,6 +43,7 @@ EXPOSURES = [
     ("/ftp/acquisitions.md", re.compile(r"(confidential|acquisition|do not distribute)", re.I), "Confidential document exposed (/ftp/acquisitions.md)", Severity.high, ["CWE-200", "CWE-552"], "A01:2025"),
     ("/ftp/legal.md", re.compile(r"(Legal|Lorem|confidential|License|^#\s)", re.I | re.M), "File readable via /ftp directory (/ftp/legal.md)", Severity.info, ["CWE-548"], "A01:2025"),
     ("/encryptionkeys/", re.compile(r"(listing directory|\.key|href=|Index of)", re.I), "Exposed encryption keys directory (/encryptionkeys)", Severity.high, ["CWE-312", "CWE-522"], "A04:2025"),
+    ("/rest/admin/application-configuration", re.compile(r'"(config|application|server|ctf|challenges)"\s*:', re.I), "Admin application configuration readable without authentication", Severity.high, ["CWE-284", "CWE-200"], "A01:2025"),
     ("/metrics", re.compile(r"(# HELP|# TYPE|process_cpu|nodejs_|http_request)", re.I), "Prometheus metrics endpoint exposed", Severity.medium, ["CWE-200"], "A02:2025"),
     ("/api-docs", re.compile(r"(swagger|openapi|\"paths\"\s*:)", re.I), "API documentation / Swagger exposed", Severity.low, ["CWE-200"], "A02:2025"),
     ("/.git/config", re.compile(r"\[core\]|repositoryformatversion"), "Exposed .git repository config", Severity.high, ["CWE-538"], "A01:2025"),
@@ -62,6 +63,12 @@ TRAVERSAL = [
 # Correct, path-appropriate wording for endpoints that are not simply "sensitive content to lock down".
 # security.txt is *meant* to be public; API docs / GraphQL are informational, not secrets to hide.
 EXPOSURE_NOTES = {
+    "/rest/admin/application-configuration": (
+        "The admin application-configuration endpoint returns the app's configuration to an "
+        "unauthenticated request. This is a broken-access-control issue (anyone can read it), not "
+        "merely an information leak — it exposes settings and may reveal internal details.",
+        "Require authentication and an admin role on this endpoint; do not serve configuration to "
+        "anonymous users, and remove any sensitive values from the response."),
     "/.well-known/security.txt": (
         "A security.txt policy file is published. This is expected and recommended (RFC 9116) — it is "
         "informational only, not a vulnerability.",

@@ -1,6 +1,7 @@
 """Scanner interface and the shared per-scan context."""
 from __future__ import annotations
 
+import re
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -10,6 +11,14 @@ from ..config import Settings
 from ..models import Finding, ScanRequest, TargetKind
 
 PROFILES = ("quick", "standard", "full")
+
+# A spider sometimes scrapes stack-trace frames ("/build/routes/fileServer.js:43:13") out of an error
+# page and treats them as links. Those are source locations, not reachable URLs — drop them.
+_STACK_FRAME = re.compile(r":\d+:\d+/?(\?|#|$)")
+
+
+def _is_stack_frame(url: str) -> bool:
+    return bool(_STACK_FRAME.search(url))
 
 
 @dataclass
@@ -39,7 +48,7 @@ class ScanContext:
 
     def add_urls(self, urls) -> None:
         with self._lock:
-            self.crawled_urls.update(u for u in urls if u)
+            self.crawled_urls.update(u for u in urls if u and not _is_stack_frame(u))
 
     def command(self, text: str) -> None:
         """Report a backend operation this scanner is performing (an HTTP request, an API call,

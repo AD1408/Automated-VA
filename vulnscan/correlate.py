@@ -66,12 +66,17 @@ def _fold(cur: Finding, f: Finding) -> None:
 # We collapse these known classes by (type, location) in a second pass. Only well-understood
 # hygiene findings are listed, so distinct issues that merely share a CWE are never merged.
 _CANON_TYPES: list[tuple] = [
+    # null-byte bypass is a DISTINCT exploit, matched before the /ftp path rule so the two
+    # null-byte files collapse together (one HIGH finding) instead of into the /ftp directory listing.
+    (re.compile(r"null.?byte|improper.null|null-byte-filter", re.I), "null-byte-bypass"),
     (re.compile(r"content.security.policy|\bcsp\b", re.I), "missing-csp"),
     (re.compile(r"cross.?domain.*(javascript|script|\bjs\b)\s*(inclusion|source)|cross-domain js", re.I), "cross-domain-js"),
-    (re.compile(r"cross.origin resource sharing|access.control.allow.origin|\bcors\b", re.I), "cors-misconfig"),
+    # CORS: include ZAP's own alert name ("Cross-Domain Misconfiguration") and nikto's free-text form.
+    (re.compile(r"cross.origin resource sharing|access.control.allow.origin|\bcors\b|cross.?domain\s+misconfig|arbitrary\s+origin", re.I), "cors-misconfig"),
     (re.compile(r"anti.?clickjack|x.frame.options|frame.?ancestors|clickjack", re.I), "clickjacking"),
     (re.compile(r"strict.transport.security|\bhsts\b", re.I), "missing-hsts"),
     (re.compile(r"x.content.type.options|mime.?sniff", re.I), "missing-content-type-options"),
+    (re.compile(r"referrer.policy", re.I), "referrer-policy"),
     (re.compile(r"cookie.*(httponly|secure|samesite)|\bhttponly\b|\bsamesite\b", re.I), "cookie-flags"),
     (re.compile(r"cache.?control|retrieved from cache|\bstorable\b", re.I), "cache-control"),
     (re.compile(r"(^|[^a-z])/ftp\b|ftp (folder|directory|server)", re.I), "ftp-directory"),
@@ -80,9 +85,11 @@ _CANON_TYPES: list[tuple] = [
     (re.compile(r"server.?status", re.I), "server-status"),
 ]
 # Host-level issues: collapse per host, not per URL. Response headers / cookies are reported once
-# per page crawled; a browsable /ftp directory is one exposure however many files are listed in it.
+# per page crawled; a browsable /ftp directory is one exposure however many files are listed in it;
+# the null-byte bypass is one issue however many backup files it leaks.
 _SITEWIDE = {"missing-csp", "cross-domain-js", "cors-misconfig", "clickjacking", "missing-hsts",
-             "missing-content-type-options", "cookie-flags", "cache-control", "ftp-directory"}
+             "missing-content-type-options", "referrer-policy", "cookie-flags", "cache-control",
+             "ftp-directory", "null-byte-bypass"}
 
 
 def _canonical_type(f: Finding) -> str:

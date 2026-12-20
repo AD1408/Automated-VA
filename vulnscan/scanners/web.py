@@ -41,6 +41,42 @@ STACK_TRACE = re.compile(r"(Traceback \(most recent call last\)|at [\w.$]+\([\w]
                          r"System\.\w+Exception|Fatal error</b>:|Warning</b>:.*on line|SQLSTATE\[|ORA-\d{5}|"
                          r"node_modules/|ReferenceError:|TypeError:.*\n\s+at )")
 
+# Minimal retire.js-style check: client-side libraries with well-known vulnerable version ranges.
+_JS_LIBS = [
+    ("jQuery", re.compile(r"jquery[^\"'<>]{0,12}?(\d+\.\d+\.\d+)", re.I), (3, 5, 0),
+     "jQuery before 3.5.0 has known cross-site scripting issues (CVE-2020-11022 / CVE-2020-11023)."),
+    ("Bootstrap", re.compile(r"bootstrap[^\"'<>]{0,12}?(\d+\.\d+\.\d+)", re.I), (4, 3, 1),
+     "Bootstrap before 4.3.1 is affected by XSS in data-* attributes (e.g. CVE-2019-8331)."),
+    ("AngularJS", re.compile(r"angular(?:js)?(?:\.min)?\.js[^\"'<>]{0,12}?(1\.\d+\.\d+)|angular[^\"'<>]{0,8}?(1\.\d+\.\d+)", re.I),
+     (1, 999, 0), "AngularJS 1.x is end-of-life and unsupported, with unpatched security issues."),
+]
+
+
+def _ver(t: str) -> tuple:
+    try:
+        return tuple(int(x) for x in t.split("."))
+    except ValueError:
+        return (0,)
+
+
+def detect_outdated_js(html: str, loc, tool: str) -> list[Finding]:
+    """Flag outdated front-end libraries referenced in the page (e.g. jQuery 2.2.4)."""
+    out, seen = [], set()
+    for name, rx, safe, note in _JS_LIBS:
+        m = rx.search(html or "")
+        if not m or name in seen:
+            continue
+        ver = next((g for g in m.groups() if g), None)
+        if ver and _ver(ver) < safe:
+            seen.add(name)
+            out.append(Finding(
+                title=f"Outdated JavaScript library: {name} {ver}", severity=Severity.medium,
+                confidence=Confidence.medium, tool=tool, rule_id=f"outdated-js-{name.lower()}",
+                category="web", cwe=["CWE-1104"], owasp=["A06:2025"], location=loc,
+                evidence=m.group(0)[:160], description=f"The application loads {name} {ver}. {note}",
+                remediation=f"Upgrade {name} to a current, supported release and re-test."))
+    return out
+
 
 class HttpChecksScanner(Scanner):
     name = "http_checks"
@@ -57,6 +93,7 @@ class HttpChecksScanner(Scanner):
             ctx.page_texts[str(r.url)] = _strip_html(r.text)[:50_000]
             h = {k.lower(): v for k, v in r.headers.items()}
             loc = Location(url=str(r.url))
+            out += detect_outdated_js(r.text, loc, self.name)
             for name, (title, sev, cwe, fix) in SECURITY_HEADERS.items():
                 if name not in h:
                     out.append(Finding(title=title, severity=sev, confidence=Confidence.high, tool=self.name,
@@ -101,11 +138,15 @@ class HttpChecksScanner(Scanner):
                 acac = rc.headers.get("access-control-allow-credentials", "").lower() == "true"
                 if acao == evil or (acao == "null"):
                     out.append(Finding(title="CORS policy reflects arbitrary origins", tool=self.name, rule_id="cors-reflect",
-                                       severity=Severity.high if acac else Severity.medium, category="web", location=loc,
+                                       severity=Severity.high if acac else Severity.low, category="web", location=loc,
                                        cwe=["CWE-942"], confidence=Confidence.high,
                                        evidence=f"Access-Control-Allow-Origin: {acao}; Allow-Credentials: {acac}",
-                                       description="Any website can read responses from this origin"
-                                                   + (" including authenticated data." if acac else "."),
+                                       description="The server reflects any Origin in Access-Control-Allow-Origin. "
+                                                   + ("Credentials are also allowed, so a malicious site can read this user's "
+                                                      "authenticated responses — high impact."
+                                                      if acac else
+                                                      "Credentials are NOT allowed, so only responses available without a session "
+                                                      "are exposed; impact is limited unless a sensitive endpoint relies on this."),
                                        remediation="Use an explicit allow-list of trusted origins; never reflect the Origin header."))
             except httpx.HTTPError:
                 pass
@@ -214,11 +255,14 @@ class NucleiScanner(Scanner):
             if not any(tdir.iterdir()):
                 raise RuntimeError("nuclei templates could not be downloaded (needs access to github.com)")
         cmd = [exe, "-u", ctx.base_url, "-t", str(tdir), "-jsonl", "-o", str(out), "-silent", "-severity", sev,
-               "-rl", "50", "-c", "10", "-ni", "-duc", "-exclude-tags", "dos,fuzz,intrusive", "-timeout", "10"]
-        # On anything but a full scan, restrict to template classes that matter for a web target so a
-        # run doesn't spend ~30 min walking thousands of irrelevant templates for one finding.
-        if ctx.profile != "full":
-            cmd += ["-tags", "cve,exposure,misconfig,misconfiguration,tech,default-login,exposed-panels"]
+               "-rl", "150", "-c", "25", "-ni", "-duc", "-exclude-tags", "dos,fuzz,intrusive", "-timeout", "8"]
+        # Restrict to template classes that matter for one web app, and leave out the massive `cve` and
+        # `tech` groups: on a single host they rarely fire yet make the run blow past the tool timeout
+        # (killed mid-run = zero results). `full` adds cve back for completeness.
+        tags = "exposure,misconfig,misconfiguration,default-login,exposed-panels,config"
+        if ctx.profile == "full":
+            tags += ",cve,tech"
+        cmd += ["-tags", tags]
         for k, v in ctx.request.auth_headers.items():
             cmd += ["-H", f"{k}: {v}"]
         proc = run(cmd, ctx.settings.tool_timeout, ok_codes=None)
@@ -322,7 +366,9 @@ def parse_zap_alerts(alerts: list[dict]) -> list[Finding]:
     out = []
     for (plugin, _, param), items in groups.items():
         a = max(items, key=lambda x: ZAP_RISK.get(str(x.get("risk")), Severity.info).rank)
-        urls = sorted({x.get("url", "").split("#")[0] for x in items if x.get("url")})
+        # drop stack-trace frames ("....js:43:13") the spider mistook for links
+        urls = sorted({u for u in (x.get("url", "").split("#")[0] for x in items if x.get("url"))
+                       if not re.search(r":\d+:\d+/?(\?|$)", u)})
         cwe = a.get("cweid")
         evidence = a.get("evidence", "") or a.get("attack", "")
         if len(urls) > 1:
@@ -471,36 +517,56 @@ class SqlmapScanner(Scanner):
         ensure_in_scope(ctx.base_url, ctx.settings)
         outdir = ctx.artifact("sqlmap")
         results = ctx.artifact("sqlmap-results.csv")
-        # Seed always-useful API parameters the SPA crawl never links to (e.g. Juice Shop's product
-        # search), so a parameter-based SQLi isn't missed just because no <a href> points at it.
-        seeds = [urljoin(ctx.base_url, "rest/products/search?q=test"),
-                 urljoin(ctx.base_url, "api/products/search?q=test"),
-                 urljoin(ctx.base_url, "search?q=test")]
-        candidates = [u for u in pick_injection_candidates(list(ctx.crawled_urls) + seeds,
-                                                           40 if ctx.profile == "full" else 20)
-                      if urlparse(u).hostname == ctx.host]
-        # level/risk 1 misses many parameters; 2/2 (3/2 on a full scan) catches the common injection
-        # points without the runtime blow-up of level 5. No --smart: on a known-vulnerable target its
-        # heuristic pre-filter was skipping genuinely injectable parameters (sqlmap found 0).
-        level, risk = ("3", "2") if ctx.profile == "full" else ("2", "2")
-        common = ["--batch", "--level", level, "--risk", risk, "--threads", "4", "--timeout", "15",
-                  "--retries", "1", "--output-dir", str(outdir), "--results-file", str(results), "--disable-coloring"]
+        # level 3, no --smart: on a known-vulnerable target the heuristic pre-filter was skipping
+        # genuinely injectable parameters (sqlmap found 0). --technique omits time-based blind (T) to
+        # keep runtime bounded while still catching error/boolean/union/stacked.
+        common = ["--batch", "--level", "3", "--risk", "2", "--technique", "BEUS", "--threads", "4",
+                  "--timeout", "15", "--retries", "1", "--output-dir", str(outdir),
+                  "--results-file", str(results), "--disable-coloring"]
         for k, v in ctx.request.auth_headers.items():
             common += ["--headers", f"{k}: {v}"]
+
+        # 1) Targeted runs at the exact parameters other probes point to: a known GET search param and
+        #    the JSON login body. Pinning -p focuses sqlmap on the injectable field instead of crawling.
+        search_ep = self._first_reachable(ctx, ["rest/products/search?q=test", "api/products/search?q=test", "search?q=test"])
+        if search_ep:
+            ctx.command(f"sqlmap -u {search_ep} -p q --level 3")
+            run([exe, "-u", search_ep, "-p", "q", *common], ctx.settings.tool_timeout, ok_codes=None)
+        login_ep = _find_login_endpoint(ctx.base_url)
+        if login_ep:
+            ctx.command(f"sqlmap -u {login_ep} --data '{{email,password}}' -p email --level 3")
+            run([exe, "-u", login_ep, "--data", '{"email":"a@a.test","password":"x"}',
+                 "--headers", "Content-Type: application/json", "-p", "email", *common],
+                ctx.settings.tool_timeout, ok_codes=None)
+
+        # 2) Broad pass over everything the crawl discovered, for parameters we didn't anticipate.
+        candidates = [u for u in pick_injection_candidates(ctx.crawled_urls, 40 if ctx.profile == "full" else 20)
+                      if urlparse(u).hostname == ctx.host]
         if candidates:
             listfile = ctx.artifact("sqlmap-targets.txt")
             listfile.write_text("\n".join(candidates))
-            cmd = [exe, "-m", str(listfile), *common]
-        else:
-            cmd = [exe, "-u", ctx.base_url, "--crawl", "2", "--forms", *common]
-        run(cmd, ctx.settings.tool_timeout, ok_codes=None)
-        # Also test the JSON login body directly: the classic auth-bypass SQLi (e.g. Juice Shop's
-        # email field) is a JSON POST that crawl/forms mode never reaches, so sqlmap otherwise misses it.
-        login_ep = _find_login_endpoint(ctx.base_url)
-        if login_ep:
-            run([exe, "-u", login_ep, "--data", '{"email":"a@a.test","password":"x"}',
-                 "--headers", "Content-Type: application/json", *common], ctx.settings.tool_timeout, ok_codes=None)
+            run([exe, "-m", str(listfile), *common], ctx.settings.tool_timeout, ok_codes=None)
+        elif not (search_ep or login_ep):
+            run([exe, "-u", ctx.base_url, "--crawl", "2", "--forms", *common], ctx.settings.tool_timeout, ok_codes=None)
         return parse_sqlmap_csv(results.read_text()) if results.exists() else []
+
+    @staticmethod
+    def _first_reachable(ctx, paths: list[str]) -> str | None:
+        """Return the first seed URL that responds (not 404), so sqlmap is pointed only at endpoints
+        that actually exist on this target."""
+        try:
+            with httpx.Client(timeout=10, follow_redirects=True, verify=False,  # nosec B501 - reachability probe
+                              headers=dict(ctx.request.auth_headers)) as c:
+                for p in paths:
+                    u = urljoin(ctx.base_url, p)
+                    try:
+                        if c.get(u).status_code != 404:
+                            return u
+                    except httpx.HTTPError:
+                        continue
+        except httpx.HTTPError:
+            return None
+        return None
 
 
 _LOGIN_PATHS = ["/rest/user/login", "/api/login", "/login", "/api/auth/login", "/user/login", "/auth/login"]

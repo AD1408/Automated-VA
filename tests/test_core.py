@@ -134,6 +134,55 @@ def test_nmap_relabels_web_port():
     assert "ppp" not in findings[0].title and "http" in findings[0].title
 
 
+def test_nullbyte_stays_separate_from_ftp():
+    """The null-byte bypass is a distinct exploit with a distinct fix — it must NOT fold into the
+    /ftp directory finding, but its two files must collapse into one HIGH finding."""
+    ftp = Finding(title="Exposed file server directory (/ftp)", tool="webprobe", severity=Severity.high,
+                  location=Location(url="https://shop.test/ftp/"))
+    nb1 = Finding(title="Null-byte bypasses file-type filter, exposing backup file", tool="webprobe",
+                  severity=Severity.high, rule_id="null-byte-filter-bypass", evidence="package.json.bak",
+                  location=Location(url="https://shop.test/ftp/package.json.bak%2500.md"))
+    nb2 = Finding(title="Null-byte bypasses file-type filter, exposing backup coupon file", tool="webprobe",
+                  severity=Severity.high, rule_id="null-byte-filter-bypass", evidence="coupons",
+                  location=Location(url="https://shop.test/ftp/coupons_2013.md.bak%2500.md"))
+    out = merge([ftp, nb1, nb2])
+    nulls = [f for f in out if "null-byte" in f.title.lower()]
+    ftps = [f for f in out if f.title.startswith("Exposed file server")]
+    assert len(nulls) == 1 and len(ftps) == 1          # distinct issues, not merged together
+    assert "coupons" in nulls[0].evidence and "package.json" in nulls[0].evidence  # both files kept
+
+
+def test_merge_collapses_referrer_policy_and_zap_cors():
+    """Referrer-Policy from nikto + http_checks collapse; ZAP's 'Cross-Domain Misconfiguration'
+    (its name for CORS) folds with nikto's CORS."""
+    rp = [Finding(title="Missing Referrer-Policy header", tool="http_checks", severity=Severity.info,
+                  location=Location(url="https://shop.test/")),
+          Finding(title="Suggested security header missing: Referrer-Policy", tool="nikto", severity=Severity.low,
+                  location=Location(url="https://shop.test/"))]
+    assert len([f for f in merge(rp) if "referrer" in f.title.lower()]) == 1
+    cors = [Finding(title="Cross-Domain Misconfiguration", tool="zap", severity=Severity.medium,
+                    location=Location(url="https://shop.test/")),
+            Finding(title="Retrieved access-control-allow-origin header", tool="nikto", severity=Severity.low,
+                    location=Location(url="https://shop.test/"))]
+    assert len(merge(cors)) == 1
+
+
+def test_outdated_js_detection():
+    from vulnscan.scanners.web import detect_outdated_js
+    from vulnscan.models import Location as L
+    html = '<script src="https://code.jquery.com/jquery-2.2.4.min.js"></script>'
+    out = detect_outdated_js(html, L(url="https://shop.test/"), "http_checks")
+    assert any("jQuery 2.2.4" in f.title and "A06:2025" in f.owasp for f in out)
+    # a current version is not flagged
+    assert detect_outdated_js('<script src="/jquery-3.7.1.min.js">', L(url="x"), "http_checks") == []
+
+
+def test_stack_frame_urls_filtered():
+    from vulnscan.scanners.base import _is_stack_frame
+    assert _is_stack_frame("https://shop.test/build/routes/fileServer.js:43:13")
+    assert not _is_stack_frame("https://shop.test/rest/products/search?q=test")
+
+
 def test_hsts_on_http_is_false_positive():
     """A 'missing HSTS' flag on a plain-HTTP URL is moot — the real issue is the lack of HTTPS."""
     from vulnscan.correlate import heuristic_triage

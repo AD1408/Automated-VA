@@ -108,6 +108,41 @@ def test_merge_collapses_ftp_directory():
     assert len([f for f in out if "/ftp" in f.title]) == 1
 
 
+def test_merge_keeps_per_file_evidence_and_max_severity():
+    """Collapsing /ftp files must not lose the HIGH confidential file's proof (acquisitions.md
+    regression): the merged finding is HIGH and still contains each file's evidence."""
+    dir_f = Finding(title="Exposed file server directory (/ftp)", tool="webprobe", severity=Severity.info,
+                    evidence="Index of /ftp", location=Location(url="https://shop.test/ftp/"))
+    conf = Finding(title="Confidential document exposed (/ftp/acquisitions.md)", tool="webprobe",
+                   severity=Severity.high, evidence="This document is confidential!",
+                   location=Location(url="https://shop.test/ftp/acquisitions.md"))
+    out = merge([dir_f, conf])
+    ftp = [f for f in out if "/ftp" in f.title]
+    assert len(ftp) == 1
+    assert ftp[0].severity == Severity.high
+    assert "confidential" in ftp[0].evidence.lower()  # acquisitions.md proof survived the merge
+
+
+def test_nmap_relabels_web_port():
+    """nmap's port-table guess (3000 -> 'ppp') must be corrected to http for the known web port."""
+    from vulnscan.scanners.network import parse_nmap_xml
+    xml = ('<nmaprun><host><address addr="10.0.0.1" addrtype="ipv4"/>'
+           '<ports><port protocol="tcp" portid="3000"><state state="open"/>'
+           '<service name="ppp"/></port></ports></host></nmaprun>')
+    findings, services = parse_nmap_xml(xml, http_ports={3000})
+    assert services[0]["service"] == "http"
+    assert "ppp" not in findings[0].title and "http" in findings[0].title
+
+
+def test_hsts_on_http_is_false_positive():
+    """A 'missing HSTS' flag on a plain-HTTP URL is moot — the real issue is the lack of HTTPS."""
+    from vulnscan.correlate import heuristic_triage
+    f = Finding(title="Strict-Transport-Security Header Not Set", tool="zap", severity=Severity.low,
+                location=Location(url="http://shop.test/"))
+    heuristic_triage([f], log=lambda *a, **k: None)
+    assert f.status == "likely_false_positive"
+
+
 def test_tool_self_findings_suppressed():
     """'ZAP is Out of Date' describes the scanner, not the target — must not be a reported vuln."""
     from vulnscan.correlate import heuristic_triage
@@ -150,6 +185,18 @@ def test_result_funnel():
     # older scans with no funnel captured still build cleanly
     r2 = build_result({"scan_id": "t", "kind": "url"}, {}, [], [], "s")
     assert r2["summary"]["funnel"] == {}
+
+
+def test_coverage_credits_producing_tool():
+    """A category with a finding must never read 'not tested', and must credit the tool that
+    actually produced it (not only the statically-listed coverage tools)."""
+    from vulnscan.pipeline import _coverage
+    f = Finding(title="Session ID in URL", tool="webprobe", severity=Severity.medium,
+                owasp=["A07:2025"], location=Location(url="https://shop.test/"), status="open")
+    f.sources = ["webprobe"]
+    cov = _coverage([f], ran_ok={"webprobe"})
+    assert cov["A07:2025"]["findings"] == 1
+    assert "webprobe" in cov["A07:2025"]["tested_by"]  # credited, so never "not tested"
 
 
 def test_recon_fixture():

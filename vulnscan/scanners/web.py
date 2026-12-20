@@ -109,7 +109,7 @@ class HttpChecksScanner(Scanner):
                                        remediation="Use an explicit allow-list of trusted origins; never reflect the Origin header."))
             except httpx.HTTPError:
                 pass
-            # HTTP -> HTTPS
+            # Transport security
             p = urlparse(str(r.url))
             if p.scheme == "https":
                 try:
@@ -122,11 +122,23 @@ class HttpChecksScanner(Scanner):
                                            remediation="Redirect all HTTP traffic to HTTPS (301) and enable HSTS."))
                 except httpx.HTTPError:
                     pass
-            elif p.scheme == "http" and p.hostname not in ("localhost", "127.0.0.1") and "." in (p.hostname or ""):
-                out.append(Finding(title="Site served over plain HTTP", severity=Severity.medium, tool=self.name,
-                                   rule_id="plain-http", category="tls", cwe=["CWE-319"], location=loc,
-                                   confidence=Confidence.high, description="Traffic, including credentials, is not encrypted.",
-                                   remediation="Serve the site over HTTPS only."))
+            elif p.scheme == "http":
+                # the site is served over cleartext — the real issue (not a "missing HSTS" header,
+                # which does nothing without HTTPS). Only report it if HTTPS is genuinely unavailable.
+                https_ok = False
+                try:
+                    rs = c.get(f"https://{p.hostname}/", follow_redirects=False, timeout=8)
+                    https_ok = rs.status_code < 500
+                except httpx.HTTPError:
+                    https_ok = False
+                if not https_ok:
+                    out.append(Finding(title="Site served over cleartext HTTP (no HTTPS)", severity=Severity.medium,
+                                       tool=self.name, rule_id="cleartext-http", category="web", cwe=["CWE-319"],
+                                       location=loc, confidence=Confidence.high,
+                                       description="The application is served over plain HTTP with no HTTPS available, so all "
+                                                   "traffic — including credentials and session tokens — travels unencrypted and "
+                                                   "can be read or altered by anyone on the network path.",
+                                       remediation="Serve the site over HTTPS with a valid certificate, redirect all HTTP to HTTPS (301), then enable HSTS."))
             # exposed files
             for path, (pattern, title, sev, cwe) in SENSITIVE_PATHS.items():
                 try:
@@ -203,6 +215,10 @@ class NucleiScanner(Scanner):
                 raise RuntimeError("nuclei templates could not be downloaded (needs access to github.com)")
         cmd = [exe, "-u", ctx.base_url, "-t", str(tdir), "-jsonl", "-o", str(out), "-silent", "-severity", sev,
                "-rl", "50", "-c", "10", "-ni", "-duc", "-exclude-tags", "dos,fuzz,intrusive", "-timeout", "10"]
+        # On anything but a full scan, restrict to template classes that matter for a web target so a
+        # run doesn't spend ~30 min walking thousands of irrelevant templates for one finding.
+        if ctx.profile != "full":
+            cmd += ["-tags", "cve,exposure,misconfig,misconfiguration,tech,default-login,exposed-panels"]
         for k, v in ctx.request.auth_headers.items():
             cmd += ["-H", f"{k}: {v}"]
         proc = run(cmd, ctx.settings.tool_timeout, ok_codes=None)
@@ -235,7 +251,6 @@ def parse_nikto(data, spa: bool = False) -> list[Finding]:
                                                          "admin", "exposed", "disclos")) else Severity.low
         urls = sorted({u for u, _ in items})
         many = len(items) > 10
-        refs = v.get("references") or ""
         desc = key
         if many:
             desc += (f"\n\nReported for {len(items)} paths. When a web app returns HTTP 200 for every path "
@@ -248,7 +263,7 @@ def parse_nikto(data, spa: bool = False) -> list[Finding]:
             title=key[:140] + (f" ({len(items)} paths)" if len(items) > 1 else ""),
             severity=Severity.info if soft and sev == Severity.low else sev,
             confidence=Confidence.low if soft else Confidence.medium, tool="nikto", rule_id=str(v.get("id", "")),
-            category="web", description=desc, references=[refs] if isinstance(refs, str) and refs else [],
+            category="web", description=desc, references=[],  # nikto's auto-refs are noisy/off-topic; RAG gives guidance by CWE
             evidence="\n".join(u for u in urls[:15]) if len(urls) > 1 else "",
             location=Location(url=url, method=v.get("method")),
         ))
@@ -456,12 +471,19 @@ class SqlmapScanner(Scanner):
         ensure_in_scope(ctx.base_url, ctx.settings)
         outdir = ctx.artifact("sqlmap")
         results = ctx.artifact("sqlmap-results.csv")
-        candidates = [u for u in pick_injection_candidates(ctx.crawled_urls, 40 if ctx.profile == "full" else 15)
+        # Seed always-useful API parameters the SPA crawl never links to (e.g. Juice Shop's product
+        # search), so a parameter-based SQLi isn't missed just because no <a href> points at it.
+        seeds = [urljoin(ctx.base_url, "rest/products/search?q=test"),
+                 urljoin(ctx.base_url, "api/products/search?q=test"),
+                 urljoin(ctx.base_url, "search?q=test")]
+        candidates = [u for u in pick_injection_candidates(list(ctx.crawled_urls) + seeds,
+                                                           40 if ctx.profile == "full" else 20)
                       if urlparse(u).hostname == ctx.host]
         # level/risk 1 misses many parameters; 2/2 (3/2 on a full scan) catches the common injection
-        # points (e.g. the Juice Shop product-search `q`) without the runtime blow-up of level 5.
+        # points without the runtime blow-up of level 5. No --smart: on a known-vulnerable target its
+        # heuristic pre-filter was skipping genuinely injectable parameters (sqlmap found 0).
         level, risk = ("3", "2") if ctx.profile == "full" else ("2", "2")
-        common = ["--batch", "--level", level, "--risk", risk, "--smart", "--threads", "4", "--timeout", "15",
+        common = ["--batch", "--level", level, "--risk", risk, "--threads", "4", "--timeout", "15",
                   "--retries", "1", "--output-dir", str(outdir), "--results-file", str(results), "--disable-coloring"]
         for k, v in ctx.request.auth_headers.items():
             common += ["--headers", f"{k}: {v}"]

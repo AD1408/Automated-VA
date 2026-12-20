@@ -59,6 +59,23 @@ TRAVERSAL = [
 ]
 
 
+# Correct, path-appropriate wording for endpoints that are not simply "sensitive content to lock down".
+# security.txt is *meant* to be public; API docs / GraphQL are informational, not secrets to hide.
+EXPOSURE_NOTES = {
+    "/.well-known/security.txt": (
+        "A security.txt policy file is published. This is expected and recommended (RFC 9116) — it is "
+        "informational only, not a vulnerability.",
+        "No action needed. Keep it public; just ensure the contact/policy details are current."),
+    "/api-docs": (
+        "Swagger / OpenAPI documentation is publicly reachable, revealing the full API surface to anyone.",
+        "If the docs are not meant to be public, require authentication or disable them in production; "
+        "otherwise ensure they expose no internal-only endpoints."),
+    "/graphql": (
+        "A GraphQL endpoint is reachable; if introspection is enabled it reveals the entire schema.",
+        "Disable introspection in production and enforce query depth/complexity limits and authz on resolvers."),
+}
+
+
 def _set_param(url: str, param: str, value: str) -> str:
     p = urlparse(url)
     q = parse_qs(p.query, keep_blank_values=True)
@@ -146,13 +163,15 @@ class WebProbeScanner(Scanner):
             if r.status_code == 200 and sig.search(r.text[:4000]):
                 out.append(Finding(
                     title=title, severity=Severity.high, confidence=Confidence.high, tool=self.name,
-                    rule_id="path-traversal", category="web", owasp=["A01:2025"], cwe=cwe,
-                    description=f"A crafted path ({rawpath}) bypassed the file-type restriction and served a "
-                                "restricted backup file — confirmed path traversal / improper access control.",
+                    rule_id="null-byte-filter-bypass", category="web", owasp=["A01:2025"], cwe=cwe,
+                    description=f"A null byte ({rawpath}) defeated the server's file-type (.md/.pdf) allow-list and "
+                                "served a restricted backup file. This is a null-byte / improper-null-termination "
+                                "bypass (CWE-158) of the download filter, not directory traversal — the path does "
+                                "not climb directories, it tricks the extension check.",
                     evidence=f"GET {rawpath} -> HTTP 200\n{r.text[:200]}",
                     location=Location(url=base + rawpath),
-                    remediation="Canonicalise and validate file paths; reject null bytes and traversal sequences; "
-                                "serve downloads from an allow-list, not by user-supplied name."))
+                    remediation="Reject null bytes and decode input fully before validating; enforce the file-type "
+                                "check on the canonical name; serve downloads from an allow-list, not by user-supplied name."))
         return out
 
     # ---- exposed sensitive endpoints (content-verified) ----
@@ -164,12 +183,14 @@ class WebProbeScanner(Scanner):
             except httpx.HTTPError:
                 continue
             if r.status_code == 200 and sig.search(r.text[:20000]):
+                desc, fix = EXPOSURE_NOTES.get(path, (
+                    f"{path} is publicly accessible and returns sensitive content (confirmed).",
+                    "Restrict access to this path; remove it from the public web root or require authentication."))
                 out.append(Finding(
                     title=title, severity=sev, confidence=Confidence.high, tool=self.name,
                     rule_id=f"exposure{path}", category="web", owasp=[owasp], cwe=cwe,
-                    description=f"{path} is publicly accessible and returns sensitive content (confirmed).",
-                    evidence=r.text[:300], location=Location(url=str(r.url)),
-                    remediation="Restrict access to this path; remove it from the public web root or require authentication."))
+                    description=desc, evidence=r.text[:300], location=Location(url=str(r.url)),
+                    remediation=fix))
         return out
 
     # ---- SQL-injection auth bypass on login endpoints (confirmed by token) ----

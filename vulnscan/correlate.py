@@ -18,10 +18,38 @@ from .rag import get_kb, guidance_text
 CONF_RANK = {"high": 2, "medium": 1, "low": 0}
 
 
+def _loc_label(f: Finding) -> str:
+    """Short label for where a finding was found, used when listing merged sub-evidence."""
+    loc = f.location
+    if loc.url:
+        path = urlsplit(loc.url).path
+        return path or loc.url
+    return loc.file or loc.host or ""
+
+
+def _merge_evidence(cur: Finding, f: Finding) -> None:
+    """Preserve each merged finding's proof as a sub-item so collapsing (e.g. every file under
+    /ftp into one directory finding) never discards evidence like the confidential acquisitions.md."""
+    ev = (f.evidence or "").strip()
+    if not ev or ev in (cur.evidence or ""):
+        return
+    label = _loc_label(f)
+    item = f"• {label}: {ev}" if label else f"• {ev}"
+    cur.evidence = (cur.evidence.rstrip() + "\n" + item) if cur.evidence else item
+
+
 def _fold(cur: Finding, f: Finding) -> None:
-    """Fold finding f into cur: keep the worst severity/confidence, union identifiers and sources."""
+    """Fold finding f into cur: keep the worst severity/confidence, union identifiers and sources,
+    and retain every distinct finding's evidence as a sub-item."""
+    _merge_evidence(cur, f)
     if f.severity.rank > cur.severity.rank:
+        # a more severe member drives the headline (so a HIGH confidential file isn't hidden
+        # behind a lower-severity directory listing it merged into)
         cur.severity = f.severity
+        if f.title:
+            cur.title = f.title
+        if f.location and (f.location.url or f.location.file or f.location.host):
+            cur.location = f.location
     if CONF_RANK[f.confidence.value] > CONF_RANK[cur.confidence.value]:
         cur.confidence = f.confidence
     for attr in ("cve", "cwe", "owasp", "owasp_llm", "references", "sources"):
@@ -58,18 +86,34 @@ _SITEWIDE = {"missing-csp", "cross-domain-js", "cors-misconfig", "clickjacking",
 
 
 def _canonical_type(f: Finding) -> str:
-    blob = f"{f.title} {f.rule_id}"
+    # include the URL path so e.g. a nikto "Directory indexing found" at /ftp/ is recognised as the
+    # ftp-directory class even though its title doesn't contain the word "ftp".
+    path = urlsplit(f.location.url).path if f.location.url else ""
+    blob = f"{f.title} {f.rule_id} {path}"
     for rx, name in _CANON_TYPES:
         if rx.search(blob):
             return name
     return ""
 
 
-def _location_key(f: Finding, sitewide: bool) -> str:
+def _host_of(f: Finding) -> str:
     loc = f.location
     if loc.url:
         p = urlsplit(loc.url)
-        return ("host:" + p.netloc) if sitewide else ("u:" + f"{p.scheme}://{p.netloc}{p.path}".rstrip("/"))
+        return p.hostname or p.netloc
+    return loc.host or ""
+
+
+def _location_key(f: Finding, sitewide: bool) -> str:
+    # Site-wide issues collapse per HOSTNAME regardless of whether the tool recorded a full URL
+    # (zap) or just a host (nikto) — otherwise the same CORS/CSP/ftp issue stays split across tools.
+    if sitewide:
+        h = _host_of(f)
+        return ("host:" + h) if h else ""
+    loc = f.location
+    if loc.url:
+        p = urlsplit(loc.url)
+        return "u:" + f"{p.scheme}://{p.netloc}{p.path}".rstrip("/")
     if loc.file:
         return "f:" + str(loc.file)
     if loc.host:
@@ -359,7 +403,21 @@ def heuristic_triage(findings: list[Finding], log=print) -> int:
         if _re.search(r"clickjack|x.frame.options|frame.?ancestors", (f.title + " " + (f.description or "")).lower()) \
                 and _re.search(r"/socket\.io/|/sockjs|transport=polling|/api/|\.json(\?|$)", url_l):
             f.status = "likely_false_positive"
-            f.triage_note = f.triage_note or "Clickjacking flag on a non-HTML endpoint (websocket/API) — not framed, not exploitable."
+            why = ("This endpoint is a WebSocket/polling or JSON API response, not an HTML page, so it is "
+                   "never rendered inside a frame — clickjacking does not apply and X-Frame-Options would "
+                   "have no effect here.")
+            f.triage_note = why
+            f.description = why  # overwrite the generic "page can be framed" text so the FP note never contradicts itself
+            flagged += 1
+            continue
+        # HSTS only has meaning over HTTPS; flagging "missing HSTS" on a plain-HTTP URL is moot — the
+        # real problem is the lack of HTTPS, reported separately as cleartext transport (CWE-319).
+        if _re.search(r"\bhsts\b|strict.transport.security", (f.title + " " + (f.description or "")).lower()) \
+                and url_l.startswith("http://"):
+            f.status = "likely_false_positive"
+            f.triage_note = ("HSTS applies only to HTTPS responses; this site is served over cleartext HTTP, "
+                             "so the real issue is the absence of HTTPS (see the cleartext-transport finding), "
+                             "not a missing HSTS header.")
             flagged += 1
             continue
         file = f.location.file or ""
@@ -498,20 +556,24 @@ def llm_triage(findings: list[Finding], settings: Settings, source_dir: Path | N
 
 def executive_summary(meta: dict, findings: list[Finding], settings: Settings) -> str:
     counts = {s.value: sum(1 for f in findings if f.severity == s and f.status == "open") for s in Severity}
+    # the headline risk is the worst open severity — the summary must agree with the report header
+    overall = next((s for s in ("critical", "high", "medium", "low") if counts[s]), "none")
     top = [f for f in findings if f.status == "open"][:8]
-    fallback = (f"The scan of {meta['target']} produced {sum(counts.values())} open findings: "
+    fallback = (f"Overall risk: {overall.upper()}. The scan of {meta['target']} produced {sum(counts.values())} open findings: "
                 f"{counts['critical']} critical, {counts['high']} high, {counts['medium']} medium, {counts['low']} low. "
                 + ("Priority items: " + "; ".join(f.title for f in top[:5]) + "." if top else "No significant issues were found."))
     llm = LLM(settings)
     if not llm.enabled:
         return fallback
     try:
-        prompt = json.dumps({"target": meta["target"], "counts": counts,
+        prompt = json.dumps({"target": meta["target"], "counts": counts, "overall_risk": overall,
                              "top_findings": [{"title": f.title, "severity": f.severity.value, "owasp": f.owasp + f.owasp_llm}
                                               for f in top]})
         text = llm.complete("You write concise executive summaries of security assessments for engineering managers. "
                             "Two short paragraphs, plain language, no markdown headings: overall risk, then the three "
-                            "most important actions.", prompt, max_tokens=500)
+                            "most important actions. State the overall risk using exactly the provided overall_risk "
+                            "level as the headline severity — never downgrade it (if overall_risk is 'critical', say "
+                            "the overall risk is critical).", prompt, max_tokens=500)
         return text.strip() or fallback
     except LLMError:
         return fallback

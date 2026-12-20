@@ -8,6 +8,7 @@ try:
 except ImportError:  # pragma: no cover
     import xml.etree.ElementTree as ET  # nosec B405 - fallback only; defusedxml used when installed
 from pathlib import Path
+from urllib.parse import urlparse
 
 from ..models import Confidence, Finding, Location, Severity
 from ..runner import ToolNotInstalled, ToolSkipped, require, run
@@ -22,8 +23,9 @@ RISKY_PORTS = {
 CVE_LINE = re.compile(r"(CVE-\d{4}-\d{4,7})\s+(\d{1,2}\.\d)")
 
 
-def parse_nmap_xml(xml_text: str) -> tuple[list[Finding], list[dict]]:
+def parse_nmap_xml(xml_text: str, http_ports: set[int] | None = None) -> tuple[list[Finding], list[dict]]:
     findings, services = [], []
+    http_ports = http_ports or set()
     root = ET.fromstring(xml_text)  # nosec B314 - parsed with defusedxml (hardened against XXE)
     for host in root.findall("host"):
         addr = host.find("address[@addrtype='ipv4']")
@@ -38,6 +40,10 @@ def parse_nmap_xml(xml_text: str) -> tuple[list[Finding], list[dict]]:
             pnum, proto = int(port.get("portid")), port.get("protocol")
             svc = port.find("service")
             sname = svc.get("name", "") if svc is not None else ""
+            # nmap falls back to its port-number table ("3000 -> ppp") when -sV can't fingerprint the
+            # banner. If we already know this port serves the web app, trust that over the stale guess.
+            if pnum in http_ports and sname not in ("http", "https", "http-alt", "http-proxy", "https-alt"):
+                sname = "https" if (svc is not None and svc.get("tunnel") == "ssl") else "http"
             product = " ".join(x for x in (svc.get("product", ""), svc.get("version", "")) if x) if svc is not None else ""
             services.append({"host": hostname, "port": pnum, "proto": proto, "service": sname, "product": product,
                              "tunnel": svc.get("tunnel") if svc is not None else None})
@@ -81,7 +87,10 @@ class NmapScanner(Scanner):
         out = ctx.artifact("nmap.xml")
         run([exe, "-sV", "-Pn", "-T4", "--open", *ports, "--script", "vulners", "--script-args", "mincvss=5.0",
              "-oX", str(out), ctx.host], ctx.settings.tool_timeout)
-        findings, services = parse_nmap_xml(out.read_text())
+        # the scan target's own web port is known to be HTTP(S) — pass it so nmap's port-table guess
+        # (e.g. 3000 -> "ppp") doesn't mislabel it.
+        wp = urlparse(ctx.base_url).port or (443 if (ctx.base_url or "").startswith("https") else 80)
+        findings, services = parse_nmap_xml(out.read_text(), http_ports={wp})
         ctx.recon["services"] = services
         return findings
 

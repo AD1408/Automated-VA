@@ -391,7 +391,11 @@ def _coverage(open_f, ran_ok):
     cov = {}
     for cat, name in {**OWASP_TOP10, **OWASP_LLM_TOP10}.items():
         hits = [f for f in open_f if cat in f.owasp or cat in f.owasp_llm]
-        cov[cat] = {"name": name, "findings": len(hits), "tested_by": [t for t in COVERAGE.get(cat, []) if t in ran_ok],
+        # a category with findings WAS tested — by whichever tools produced them — so always credit
+        # those real sources (prevents "shows a finding but says not tested" and mis-attribution).
+        hit_tools = {t for f in hits for t in (f.sources or [f.tool])}
+        testers = sorted({t for t in COVERAGE.get(cat, []) if t in ran_ok} | hit_tools)
+        cov[cat] = {"name": name, "findings": len(hits), "tested_by": testers,
                     "max_severity": max((f.severity for f in hits), key=lambda s: s.rank).value if hits else None}
     return cov
 
@@ -424,7 +428,8 @@ def build_result(meta, recon, tool_runs, findings, summary_text, funnel=None) ->
     coverage = {}
     for cat, name in {**OWASP_TOP10, **OWASP_LLM_TOP10}.items():
         hits = [f for f in open_f if cat in f.owasp or cat in f.owasp_llm]
-        testers = [t for t in COVERAGE.get(cat, []) if t in ran_ok]
+        hit_tools = {t for f in hits for t in (f.sources or [f.tool])}
+        testers = sorted({t for t in COVERAGE.get(cat, []) if t in ran_ok} | hit_tools)
         coverage[cat] = {"name": name, "findings": len(hits), "tested_by": testers,
                          "max_severity": max((f.severity for f in hits), key=lambda s: s.rank).value if hits else None}
     worst = next((s.value for s in (Severity.critical, Severity.high, Severity.medium, Severity.low) if counts[s.value]), "none")

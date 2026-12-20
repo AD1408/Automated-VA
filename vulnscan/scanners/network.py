@@ -136,16 +136,27 @@ class OpenVASScanner(Scanner):
     def run(self, ctx):
         try:
             from gvm.connections import UnixSocketConnection
+            from gvm.errors import GvmError
             from gvm.protocols.gmp import Gmp
             from gvm.transforms import EtreeCheckCommandTransform
         except ImportError as e:
             raise ToolNotInstalled("python-gvm not installed") from e
         if not Path(ctx.settings.gvm_socket).exists():
-            raise ToolSkipped("OpenVAS is not running (start it with scripts/openvas.sh up)")
+            raise ToolSkipped(
+                "OpenVAS not connected: the Greenbone socket is not mounted into the worker. "
+                "Start Greenbone and bring the stack up with both files: "
+                "scripts/openvas.sh up  (or scripts/up.sh / up.ps1).")
         ensure_in_scope(ctx.host, ctx.settings)
         conn = UnixSocketConnection(path=ctx.settings.gvm_socket, timeout=600)
         with Gmp(connection=conn, transform=EtreeCheckCommandTransform()) as gmp:
-            gmp.authenticate(ctx.settings.gvm_username, ctx.settings.gvm_password)
+            try:
+                gmp.authenticate(ctx.settings.gvm_username, ctx.settings.gvm_password)
+            except GvmError as e:
+                raise ToolSkipped(
+                    "OpenVAS authentication failed: the worker's GVM_PASSWORD does not match the "
+                    "Greenbone admin password. Sync them with one command — "
+                    "'bash scripts/openvas.sh reset-password' — then recreate the worker. "
+                    f"({e})") from e
             name = f"vulnscan-{ctx.scan_id}"
             target_id = gmp.create_target(name=name, hosts=[ctx.host], port_list_id=ALL_IANA_TCP).get("id")
             task_id = gmp.create_task(name=name, config_id=FULL_AND_FAST, target_id=target_id,

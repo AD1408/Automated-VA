@@ -4,11 +4,19 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    @field_validator("gvm_username", "gvm_password", "zap_api_key", "github_token", mode="after")
+    @classmethod
+    def _strip_cred(cls, v):
+        # Windows .env files are often CRLF; a trailing \r (or stray quotes/space) silently
+        # corrupts a credential and breaks auth. Strip it so the value always matches.
+        return v.strip().strip('"').strip("'") if isinstance(v, str) else v
 
     # --- storage -----------------------------------------------------------
     data_dir: Path = Path("./data")

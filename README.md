@@ -75,8 +75,17 @@ Profiles: **quick** (minutes), **standard** (adds active web scanning + AI check
 ## Optional add-ons
 
 * **Prompt Guard 2**: accept Meta's licence on the [model page](https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-86M), put a **Read** token in `.env` as `HF_TOKEN`, then `docker compose up -d`.
-* **OpenVAS**: `bash scripts/openvas.sh up`, wait for the feed sync (30–60 min), then
-  `docker compose -f docker-compose.yml -f docker-compose.openvas.yml up -d`.
+* **OpenVAS**: `bash scripts/openvas.sh up` (starts Greenbone, generates + syncs the admin
+  password, prints it), wait for the feed sync (30–60 min), then bring VulnScan up **with the
+  OpenVAS override** so the worker gets the socket: `bash scripts/up.sh` (or `.\scripts\up.ps1`
+  on Windows), and scan a host/URL with the **full** profile.
+  * Auth failures are almost always a password mismatch — fix both sides at once with
+    `bash scripts/openvas.sh reset-password`, then `bash scripts/up.sh --force-recreate worker`.
+    Use a **letters-and-digits-only** password (`$ @ !` get mangled across `.env`/compose/shell).
+  * `bash scripts/openvas.sh doctor` checks the stack, the socket mount and the password end to end.
+  * OpenVAS is heavy (~4–8 GB) — give Docker Desktop **≥12 GB RAM**, or other containers (ZAP) may
+    be killed mid-scan. OpenVAS runs in its own Docker network, so it can't reach VulnScan's internal
+    containers by name (e.g. `juice-shop:3000`); scan a host IP / `host.docker.internal` instead.
 * **garak / Prowler**: set `INSTALL_GARAK=true` / `INSTALL_PROWLER=true` in `.env`, then `docker compose build`.
 * **Better or lighter LLM**: change `LLM_PROVIDER` / `LLM_MODEL` in `.env` (see comments there).
 * **Full CWE knowledge base**: `docker exec vulnscan-api python scripts/build_kb.py`.

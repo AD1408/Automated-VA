@@ -12,13 +12,21 @@ from ..models import Finding, ScanRequest, TargetKind
 
 PROFILES = ("quick", "standard", "full")
 
-# A spider sometimes scrapes stack-trace frames ("/build/routes/fileServer.js:43:13") out of an error
-# page and treats them as links. Those are source locations, not reachable URLs — drop them.
-_STACK_FRAME = re.compile(r":\d+:\d+/?(\?|#|$)")
+# A spider sometimes turns non-URLs into "links": stack-trace frames scraped from an error page
+# ("/build/routes/fileServer.js:43:13"), server dependency paths, or relative links it resolved in a
+# loop ("/assets/public/assets/public/..."). None are reachable web routes — drop them everywhere.
+_NOISE_URL = re.compile(
+    r":\d+:\d+/?(\?|#|$)"       # stack-trace frame:  something.js:43:13
+    r"|/node_modules/"          # server dependency path, never a browsable route
+    r"|(/[^/?#]+/[^/?#]+)\2")   # two-segment group repeated back-to-back = spider resolution loop
 
 
-def _is_stack_frame(url: str) -> bool:
-    return bool(_STACK_FRAME.search(url))
+def _is_noise_url(url: str) -> bool:
+    return bool(_NOISE_URL.search(url))
+
+
+# kept for callers/tests that import the old name
+_is_stack_frame = _is_noise_url
 
 
 @dataclass
@@ -48,7 +56,7 @@ class ScanContext:
 
     def add_urls(self, urls) -> None:
         with self._lock:
-            self.crawled_urls.update(u for u in urls if u and not _is_stack_frame(u))
+            self.crawled_urls.update(u for u in urls if u and not _is_noise_url(u))
 
     def command(self, text: str) -> None:
         """Report a backend operation this scanner is performing (an HTTP request, an API call,

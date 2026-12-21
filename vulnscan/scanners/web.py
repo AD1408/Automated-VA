@@ -12,7 +12,7 @@ import httpx
 from ..models import Confidence, Finding, Location, Severity
 from ..runner import ToolCancelled, ToolSkipped, is_cancelled, require, run
 from ..scope import ensure_in_scope
-from .base import ScanContext, Scanner
+from .base import ScanContext, Scanner, _is_noise_url
 
 
 def _strip_html(html: str) -> str:
@@ -72,7 +72,7 @@ def detect_outdated_js(html: str, loc, tool: str) -> list[Finding]:
             out.append(Finding(
                 title=f"Outdated JavaScript library: {name} {ver}", severity=Severity.medium,
                 confidence=Confidence.medium, tool=tool, rule_id=f"outdated-js-{name.lower()}",
-                category="web", cwe=["CWE-1104"], owasp=["A06:2025"], location=loc,
+                category="dependency", cwe=["CWE-1104"], owasp=["A03:2025"], location=loc,
                 evidence=m.group(0)[:160], description=f"The application loads {name} {ver}. {note}",
                 remediation=f"Upgrade {name} to a current, supported release and re-test."))
     return out
@@ -366,9 +366,9 @@ def parse_zap_alerts(alerts: list[dict]) -> list[Finding]:
     out = []
     for (plugin, _, param), items in groups.items():
         a = max(items, key=lambda x: ZAP_RISK.get(str(x.get("risk")), Severity.info).rank)
-        # drop stack-trace frames ("....js:43:13") the spider mistook for links
+        # drop spider artifacts (stack-trace frames, node_modules paths, resolution loops)
         urls = sorted({u for u in (x.get("url", "").split("#")[0] for x in items if x.get("url"))
-                       if not re.search(r":\d+:\d+/?(\?|$)", u)})
+                       if not _is_noise_url(u)})
         cwe = a.get("cweid")
         evidence = a.get("evidence", "") or a.get("attack", "")
         if len(urls) > 1:

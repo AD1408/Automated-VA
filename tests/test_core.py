@@ -172,7 +172,7 @@ def test_outdated_js_detection():
     from vulnscan.models import Location as L
     html = '<script src="https://code.jquery.com/jquery-2.2.4.min.js"></script>'
     out = detect_outdated_js(html, L(url="https://shop.test/"), "http_checks")
-    assert any("jQuery 2.2.4" in f.title and "A06:2025" in f.owasp for f in out)
+    assert any("jQuery 2.2.4" in f.title and "A03:2025" in f.owasp and f.category == "dependency" for f in out)
     # a current version is not flagged
     assert detect_outdated_js('<script src="/jquery-3.7.1.min.js">', L(url="x"), "http_checks") == []
 

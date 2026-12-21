@@ -13,12 +13,15 @@ from ..models import Finding, ScanRequest, TargetKind
 PROFILES = ("quick", "standard", "full")
 
 # A spider sometimes turns non-URLs into "links": stack-trace frames scraped from an error page
-# ("/build/routes/fileServer.js:43:13"), server dependency paths, or relative links it resolved in a
-# loop ("/assets/public/assets/public/..."). None are reachable web routes — drop them everywhere.
+# ("/build/routes/fileServer.js:43:13"), server-side source/dependency folders leaked in those traces
+# ("/juice-shop/build/routes/...", "/node_modules/express/lib/router/..."), or relative links it
+# resolved in a loop ("/assets/public/assets/public/..."). None are reachable web routes that a client
+# browses — they are filesystem paths inside the server — so drop them everywhere.
 _NOISE_URL = re.compile(
-    r":\d+:\d+/?(\?|#|$)"       # stack-trace frame:  something.js:43:13
-    r"|/node_modules/"          # server dependency path, never a browsable route
-    r"|(/[^/?#]+/[^/?#]+)\2")   # two-segment group repeated back-to-back = spider resolution loop
+    r":\d+:\d+/?(\?|#|$)"                     # stack-trace frame:  something.js:43:13
+    r"|/node_modules/"                        # server dependency path, never a browsable route
+    r"|/(?:build|dist|src|lib|app)/routes/"   # server-side source/route folder from a stack trace
+    r"|(/[^/?#]+/[^/?#]+)\2")                 # two-segment group repeated back-to-back = resolution loop
 
 
 def _is_noise_url(url: str) -> bool:

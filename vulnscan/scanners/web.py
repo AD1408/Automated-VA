@@ -517,27 +517,34 @@ class SqlmapScanner(Scanner):
         ensure_in_scope(ctx.base_url, ctx.settings)
         outdir = ctx.artifact("sqlmap")
         results = ctx.artifact("sqlmap-results.csv")
-        # level 3, no --smart: on a known-vulnerable target the heuristic pre-filter was skipping
-        # genuinely injectable parameters (sqlmap found 0). --technique omits time-based blind (T) to
-        # keep runtime bounded while still catching error/boolean/union/stacked.
-        common = ["--batch", "--level", "3", "--risk", "2", "--technique", "BEUS", "--threads", "4",
-                  "--timeout", "15", "--retries", "1", "--output-dir", str(outdir),
-                  "--results-file", str(results), "--disable-coloring"]
+        # --results-file accumulates every confirmed injection point across invocations; we parse it
+        # once at the very end so a later pass that times out can never discard an earlier pass's hits.
+        base = ["--batch", "--threads", "4", "--timeout", "15", "--retries", "1",
+                "--output-dir", str(outdir), "--results-file", str(results), "--disable-coloring"]
         for k, v in ctx.request.auth_headers.items():
-            common += ["--headers", f"{k}: {v}"]
+            base += ["--headers", f"{k}: {v}"]
+        # Targeted runs pin a single known-injectable parameter, so we can afford the full technique set
+        # (time-based included) at high level/risk. No --smart: its heuristic pre-filter was skipping
+        # genuinely injectable params, which is why earlier runs found nothing on a known-vulnerable target.
+        targeted = [*base, "--level", "5", "--risk", "3", "--technique", "BEUST"]
+        # The broad crawl only probes unanticipated params, so keep it cheaper and drop time-based (T).
+        broad = [*base, "--level", "3", "--risk", "2", "--technique", "BEUS"]
+        # Give the crawl at most half the tool budget so it can never starve the targeted passes, which
+        # run first; each pass is independent so one timing out does not abort the scanner.
+        t_full = ctx.settings.tool_timeout
+        t_each = max(120, t_full // 3)
 
         # 1) Targeted runs at the exact parameters other probes point to: a known GET search param and
         #    the JSON login body. Pinning -p focuses sqlmap on the injectable field instead of crawling.
         search_ep = self._first_reachable(ctx, ["rest/products/search?q=test", "api/products/search?q=test", "search?q=test"])
         if search_ep:
-            ctx.command(f"sqlmap -u {search_ep} -p q --level 3")
-            run([exe, "-u", search_ep, "-p", "q", *common], ctx.settings.tool_timeout, ok_codes=None)
+            ctx.command(f"sqlmap -u {search_ep} -p q --level 5 --risk 3 --technique BEUST")
+            self._safe_run(ctx, [exe, "-u", search_ep, "-p", "q", *targeted], t_each)
         login_ep = _find_login_endpoint(ctx.base_url)
         if login_ep:
-            ctx.command(f"sqlmap -u {login_ep} --data '{{email,password}}' -p email --level 3")
-            run([exe, "-u", login_ep, "--data", '{"email":"a@a.test","password":"x"}',
-                 "--headers", "Content-Type: application/json", "-p", "email", *common],
-                ctx.settings.tool_timeout, ok_codes=None)
+            ctx.command(f"sqlmap -u {login_ep} --data '{{\"email\":...,\"password\":...}}' -p email --level 5 --risk 3")
+            self._safe_run(ctx, [exe, "-u", login_ep, "--data", '{"email":"a@a.test","password":"x"}',
+                                 "--headers", "Content-Type: application/json", "-p", "email", *targeted], t_each)
 
         # 2) Broad pass over everything the crawl discovered, for parameters we didn't anticipate.
         candidates = [u for u in pick_injection_candidates(ctx.crawled_urls, 40 if ctx.profile == "full" else 20)
@@ -545,10 +552,21 @@ class SqlmapScanner(Scanner):
         if candidates:
             listfile = ctx.artifact("sqlmap-targets.txt")
             listfile.write_text("\n".join(candidates))
-            run([exe, "-m", str(listfile), *common], ctx.settings.tool_timeout, ok_codes=None)
+            self._safe_run(ctx, [exe, "-m", str(listfile), *broad], t_each)
         elif not (search_ep or login_ep):
-            run([exe, "-u", ctx.base_url, "--crawl", "2", "--forms", *common], ctx.settings.tool_timeout, ok_codes=None)
+            self._safe_run(ctx, [exe, "-u", ctx.base_url, "--crawl", "2", "--forms", *broad], t_each)
         return parse_sqlmap_csv(results.read_text()) if results.exists() else []
+
+    @staticmethod
+    def _safe_run(ctx, cmd, timeout):
+        """Run one sqlmap pass; a timeout or crash in this pass is logged but must not abort the others,
+        so confirmed injections already written to the shared results CSV are never lost."""
+        try:
+            run(cmd, timeout, ok_codes=None)
+        except ToolCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001 - one pass failing should not sink the scanner
+            ctx.log(f"sqlmap pass did not complete: {exc}")
 
     @staticmethod
     def _first_reachable(ctx, paths: list[str]) -> str | None:

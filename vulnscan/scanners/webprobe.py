@@ -41,7 +41,6 @@ XSS_PAYLOAD = f"{XSS_MARK}<svg/onload=alert(1)>"
 EXPOSURES = [
     ("/ftp/", re.compile(r"(listing directory|Index of|\.md|\.pdf|\.bak|acquisitions|legal\.md|href=)", re.I), "Exposed file server directory (/ftp)", Severity.high, ["CWE-548", "CWE-552"], "A01:2025"),
     ("/ftp/acquisitions.md", re.compile(r"(confidential|acquisition|do not distribute)", re.I), "Confidential document exposed (/ftp/acquisitions.md)", Severity.high, ["CWE-200", "CWE-552"], "A01:2025"),
-    ("/ftp/legal.md", re.compile(r"(Legal|Lorem|confidential|License|^#\s)", re.I | re.M), "File readable via /ftp directory (/ftp/legal.md)", Severity.info, ["CWE-548"], "A01:2025"),
     ("/encryptionkeys/", re.compile(r"(listing directory|\.key|href=|Index of)", re.I), "Exposed encryption keys directory (/encryptionkeys)", Severity.high, ["CWE-312", "CWE-522"], "A04:2025"),
     ("/rest/admin/application-configuration", re.compile(r'"(config|application|server|ctf|challenges)"\s*:', re.I), "Admin application configuration readable without authentication", Severity.high, ["CWE-284", "CWE-200"], "A01:2025"),
     ("/metrics", re.compile(r"(# HELP|# TYPE|process_cpu|nodejs_|http_request)", re.I), "Prometheus metrics endpoint exposed", Severity.medium, ["CWE-200"], "A02:2025"),

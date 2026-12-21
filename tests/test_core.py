@@ -178,9 +178,41 @@ def test_outdated_js_detection():
 
 
 def test_stack_frame_urls_filtered():
-    from vulnscan.scanners.base import _is_stack_frame
+    from vulnscan.scanners.base import _is_stack_frame, _is_noise_url
     assert _is_stack_frame("https://shop.test/build/routes/fileServer.js:43:13")
     assert not _is_stack_frame("https://shop.test/rest/products/search?q=test")
+    # server-internal source/dependency folders leaked in a stack trace are not browsable routes
+    assert _is_noise_url("https://shop.test/juice-shop/build/routes/search.js")
+    assert _is_noise_url("https://shop.test/juice-shop/node_modules/express/lib/router/index.js")
+    assert _is_noise_url("https://shop.test/assets/public/assets/public/favicon.ico")  # resolution loop
+    assert not _is_noise_url("https://shop.test/rest/admin/application-configuration")
+
+
+def test_private_ip_folds_into_colocated_exposure():
+    """A private-IP / info-disclosure finding on the SAME url as a real exposure is evidence of what
+    that endpoint leaks, not a separate issue — it folds into the more-severe finding."""
+    url = "https://shop.test/rest/admin/application-configuration"
+    expo = Finding(title="Admin application configuration readable without authentication",
+                   tool="webprobe", severity=Severity.high, rule_id="exposure/rest/admin/application-configuration",
+                   evidence='"application": {...}', location=Location(url=url))
+    ip = Finding(title="Private IP Disclosure", tool="nikto", severity=Severity.low,
+                 evidence="192.168.99.100", location=Location(url=url))
+    out = merge([expo, ip])
+    assert not any("Private IP" in f.title for f in out)          # standalone disclosure gone
+    folded = next(f for f in out if "Admin application" in f.title)
+    assert "192.168.99.100" in folded.evidence                    # its detail kept as evidence
+    assert "nikto" in folded.sources                              # tool credited
+
+
+def test_private_ip_on_other_url_stays_separate():
+    """A disclosure on a different url must NOT be folded into an unrelated exposure."""
+    expo = Finding(title="Admin application configuration readable without authentication",
+                   tool="webprobe", severity=Severity.high,
+                   location=Location(url="https://shop.test/rest/admin/application-configuration"))
+    ip = Finding(title="Private IP Disclosure", tool="nikto", severity=Severity.low,
+                 location=Location(url="https://shop.test/some/other/page"))
+    out = merge([expo, ip])
+    assert any("Private IP" in f.title for f in out)
 
 
 def test_hsts_on_http_is_false_positive():

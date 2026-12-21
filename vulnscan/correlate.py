@@ -128,6 +128,38 @@ def _location_key(f: Finding, sitewide: bool) -> str:
     return ""
 
 
+# A private/internal-IP or generic information-disclosure finding on the SAME URL as a real exposure
+# (e.g. an admin endpoint readable without auth) is just evidence of what that endpoint leaks, not a
+# separate issue — fold it into the more-severe co-located finding rather than reporting it twice.
+_DISCLOSURE_RX = re.compile(
+    r"private\s+ip|internal\s+ip|ip\s+address\s+(found|disclos)|information\s+disclosure|rfc\s?1918", re.I)
+
+
+def _is_disclosure(f: Finding) -> bool:
+    return f.severity.rank <= Severity.medium.rank and bool(_DISCLOSURE_RX.search(f"{f.title} {f.rule_id}"))
+
+
+def _subsume_disclosures(findings: list[Finding]) -> list[Finding]:
+    by_url: dict[str, list[Finding]] = {}
+    for f in findings:
+        if f.location.url:
+            by_url.setdefault(_location_key(f, sitewide=False), []).append(f)
+    drop: set[int] = set()
+    for grp in by_url.values():
+        disclosures = [f for f in grp if _is_disclosure(f)]
+        others = [f for f in grp if not _is_disclosure(f)]
+        if not (disclosures and others):
+            continue
+        host = max(others, key=lambda f: f.severity.rank)
+        for d in disclosures:
+            detail = (d.evidence or d.title).strip()
+            note = f"This endpoint also leaks an internal/private IP address: {detail}"
+            host.evidence = (host.evidence.rstrip() + "\n" + note) if host.evidence else note
+            host.sources = list(dict.fromkeys((host.sources or [host.tool]) + (d.sources or [d.tool])))
+            drop.add(id(d))
+    return [f for f in findings if id(f) not in drop]
+
+
 def merge(findings: list[Finding]) -> list[Finding]:
     """De-duplicate findings. Pass 1: fold exact fingerprint matches (same tool/rule/location,
     and identical CVEs across tools). Pass 2: collapse the same well-known web issue reported by
@@ -155,6 +187,8 @@ def merge(findings: list[Finding]) -> list[Finding]:
                 continue
             kept[key] = f
         merged.append(f)
+    # Fold co-located private-IP / info-disclosure findings into the real exposure at that URL
+    merged = _subsume_disclosures(merged)
     # Cross-tool confirmation raises confidence
     for f in merged:
         if len(set(f.sources)) > 1 and f.confidence != Confidence.high:
@@ -518,8 +552,16 @@ def attach_snippets(findings: list[Finding], source_dir, context: int = 3) -> in
 
 # ------------------------------------------------------------------ LLM triage
 TRIAGE_SYSTEM = """You are an application-security triage assistant. For each finding decide whether it is likely a
-false positive given the evidence and code context. Be conservative: only mark likely_false_positive when the evidence
-clearly shows the issue is not exploitable (test code, sanitised input, dead code, placeholder secret, etc.).
+false positive given ONLY the evidence and code context provided. Be conservative: only mark likely_false_positive when
+the evidence clearly shows the issue is not exploitable (test code, sanitised input, dead code, placeholder secret, etc.).
+
+Rules for the note, which goes into a client report:
+- Judge only on the evidence shown. Do NOT use outside knowledge about what the target is or who runs it, and never
+  describe the target as a demo, example, training, practice or intentionally-vulnerable app — that is not for you to assume.
+- State impact precisely. A wildcard CORS policy (Access-Control-Allow-Origin: *) WITHOUT Access-Control-Allow-Credentials
+  is not exploitable on its own, because the browser will not attach cookies or credentials to the cross-origin read;
+  do not call such a finding "exploitable".
+- Keep it factual and specific to this finding's evidence.
 Return a JSON array with one object per finding: {"id": str, "likely_false_positive": bool, "note": str (max 40 words)}."""
 
 

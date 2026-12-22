@@ -167,6 +167,70 @@ def test_merge_collapses_referrer_policy_and_zap_cors():
     assert len(merge(cors)) == 1
 
 
+def test_merge_prefers_first_party_headline():
+    """When our own check (http_checks) and a third-party scanner (nikto) report the same header issue,
+    the merged finding keeps OUR clean title and OUR severity, not nikto's raw string / higher number."""
+    ours = Finding(title="Missing Referrer-Policy header", tool="http_checks", severity=Severity.info,
+                   location=Location(url="https://shop.test/"))
+    nik = Finding(title="Suggested security header missing: referrer-policy.", tool="nikto",
+                  severity=Severity.low, location=Location(url="https://shop.test/"))
+    out = merge([nik, ours])  # nikto first, to prove order does not matter
+    rp = [f for f in out if "referrer" in f.title.lower()]
+    assert len(rp) == 1
+    assert rp[0].title == "Missing Referrer-Policy header"
+    assert rp[0].severity == Severity.info
+
+
+def test_cors_without_credentials_downgraded_not_fp():
+    """CORS reflecting arbitrary origins without credentials is a real (low) finding, decided in code,
+    never a false positive — and the verdict is deterministic."""
+    from vulnscan.correlate import heuristic_triage
+    f = Finding(title="CORS policy reflects arbitrary origins", tool="http_checks", severity=Severity.medium,
+                rule_id="cors-reflect", evidence="Access-Control-Allow-Origin: *; Allow-Credentials: False",
+                location=Location(url="https://shop.test/"))
+    heuristic_triage([f])
+    assert f.status == "open"                       # NOT a false positive
+    assert f.severity == Severity.low               # downgraded, not dropped
+    assert f.triage_outcome == "downgraded"
+    assert "credentials" in f.triage_note.lower()
+
+
+def test_cors_with_credentials_not_downgraded():
+    from vulnscan.correlate import heuristic_triage
+    f = Finding(title="CORS policy reflects arbitrary origins", tool="http_checks", severity=Severity.high,
+                rule_id="cors-reflect", evidence="Access-Control-Allow-Origin: evil; Allow-Credentials: True",
+                location=Location(url="https://shop.test/"))
+    heuristic_triage([f])
+    assert f.severity == Severity.high              # credentials allowed -> real high impact, untouched
+    assert f.triage_outcome != "downgraded"
+
+
+def test_socketio_sid_is_false_positive():
+    from vulnscan.correlate import heuristic_triage
+    f = Finding(title="Session ID in URL Rewrite", tool="zap", severity=Severity.medium,
+                location=Location(url="https://shop.test/socket.io/?EIO=4&transport=polling&sid=abc123"))
+    heuristic_triage([f])
+    assert f.status == "likely_false_positive"
+    assert f.triage_outcome == "false_positive"
+
+
+def test_informational_header_downgraded_to_info():
+    from vulnscan.correlate import heuristic_triage
+    f = Finding(title="Uncommon header 'x-recruiting' found", tool="nikto", severity=Severity.low,
+                location=Location(url="https://shop.test/"))
+    heuristic_triage([f])
+    assert f.severity == Severity.info
+    assert f.triage_outcome == "confirmed"
+
+
+def test_tool_self_gets_false_positive_outcome():
+    from vulnscan.correlate import heuristic_triage
+    f = Finding(title="ZAP is out of date", tool="zap", severity=Severity.medium,
+                location=Location(url="https://shop.test/"))
+    heuristic_triage([f])
+    assert f.status == "likely_false_positive" and f.triage_outcome == "false_positive"
+
+
 def test_outdated_js_detection():
     from vulnscan.scanners.web import detect_outdated_js
     from vulnscan.models import Location as L
@@ -175,6 +239,17 @@ def test_outdated_js_detection():
     assert any("jQuery 2.2.4" in f.title and "A03:2025" in f.owasp and f.category == "dependency" for f in out)
     # a current version is not flagged
     assert detect_outdated_js('<script src="/jquery-3.7.1.min.js">', L(url="x"), "http_checks") == []
+
+
+def test_dbms_signature_detection():
+    """A SQLite error string in a response is recognised, so sqlmap can be pinned with --dbms."""
+    from vulnscan.scanners.web import _DBMS_SIGNS
+    def detect(text):
+        return next((name for name, rx in _DBMS_SIGNS if rx.search(text)), None)
+    assert detect('{"error":{"message":"SQLITE_ERROR: unrecognized token: \\"\'\\""}}') == "sqlite"
+    assert detect("You have an error in your SQL syntax; MySQL server version") == "mysql"
+    assert detect("ORA-00933: SQL command not properly ended") == "oracle"
+    assert detect('{"products":[]}') is None  # a clean response pins nothing
 
 
 def test_stack_frame_urls_filtered():

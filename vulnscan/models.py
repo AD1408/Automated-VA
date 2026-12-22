@@ -103,6 +103,7 @@ class Finding(BaseModel):
     fixed_version: str | None = None
     sources: list[str] = Field(default_factory=list)  # tools that reported it (after merge)
     status: str = "open"  # open | likely_false_positive
+    triage_outcome: str = ""  # "" (undecided) | confirmed | downgraded | false_positive
     triage_note: str = ""
     guidance: str = ""  # RAG-retrieved remediation guidance
     # --- accuracy model -------------------------------------------------

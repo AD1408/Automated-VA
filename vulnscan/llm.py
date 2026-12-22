@@ -89,8 +89,9 @@ class LLM:
             raise LLMError(f"{self.provider} call failed: {e}") from e
         raise LLMError(f"Unknown LLM_PROVIDER {self.provider!r}")
 
-    def complete_json(self, system: str, user: str, max_tokens: int = 1500):
-        text = self.complete(system + "\nRespond with valid JSON only, no prose, no markdown fences.", user, max_tokens)
+    def complete_json(self, system: str, user: str, max_tokens: int = 1500, temperature: float = 0.1):
+        text = self.complete(system + "\nRespond with valid JSON only, no prose, no markdown fences.",
+                             user, max_tokens, temperature=temperature)
         return extract_json(text)
 
 

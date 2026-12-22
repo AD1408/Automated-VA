@@ -505,6 +505,17 @@ def pick_injection_candidates(urls, limit=30) -> list[str]:
     return picked
 
 
+# Backend DBMS recognised from the SQL error a quote-breaking request provokes. Names are exactly what
+# sqlmap's --dbms expects. Ordered most-specific first.
+_DBMS_SIGNS = [
+    ("sqlite", re.compile(r"SQLITE_ERROR|SQLite3?::|sqlite3\.|unrecognized token|org\.sqlite|SQLiteException", re.I)),
+    ("mysql", re.compile(r"SQL syntax.*MySQL|MySqlException|valid MySQL result|mysql_fetch|MySQLSyntaxError", re.I)),
+    ("postgresql", re.compile(r"PostgreSQL.*ERROR|pg_query|PSQLException|org\.postgresql|unterminated quoted string", re.I)),
+    ("microsoft sql server", re.compile(r"Microsoft SQL (Server|Native)|ODBC SQL Server|SQLServerException|Unclosed quotation mark", re.I)),
+    ("oracle", re.compile(r"ORA-\d{5}|Oracle error|OracleException|quoted string not properly terminated", re.I)),
+]
+
+
 class SqlmapScanner(Scanner):
     name = "sqlmap"
     needs = "web"
@@ -537,14 +548,25 @@ class SqlmapScanner(Scanner):
         # 1) Targeted runs at the exact parameters other probes point to: a known GET search param and
         #    the JSON login body. Pinning -p focuses sqlmap on the injectable field instead of crawling.
         search_ep = self._first_reachable(ctx, ["rest/products/search?q=test", "api/products/search?q=test", "search?q=test"])
-        if search_ep:
-            ctx.command(f"sqlmap -u {search_ep} -p q --level 5 --risk 3 --technique BEUST")
-            self._safe_run(ctx, [exe, "-u", search_ep, "-p", "q", *targeted], t_each)
         login_ep = _find_login_endpoint(ctx.base_url)
+        # Many apps (Juice Shop among them) run on SQLite, and sqlmap's automatic DBMS fingerprinting
+        # through a JSON endpoint often fails and makes it give up before confirming anything. Probe the
+        # endpoints once for a DBMS error signature and, when we recognise one, pin --dbms so sqlmap goes
+        # straight to the right payloads instead of mis-fingerprinting and reporting nothing.
+        dbms = self._detect_dbms(ctx, search_ep, login_ep)
+        dbms_args = ["--dbms", dbms] if dbms else []
+        if dbms:
+            ctx.log(f"sqlmap: backend looks like {dbms} (from a SQL error signature) — pinning --dbms {dbms}")
+        if search_ep:
+            ctx.command(f"sqlmap -u {search_ep} -p q --level 5 --risk 3 --technique BEUST"
+                        + (f" --dbms {dbms}" if dbms else ""))
+            self._safe_run(ctx, [exe, "-u", search_ep, "-p", "q", *targeted, *dbms_args], t_each)
         if login_ep:
-            ctx.command(f"sqlmap -u {login_ep} --data '{{\"email\":...,\"password\":...}}' -p email --level 5 --risk 3")
+            ctx.command(f"sqlmap -u {login_ep} --data '{{\"email\":...,\"password\":...}}' -p email --level 5 --risk 3"
+                        + (f" --dbms {dbms}" if dbms else ""))
             self._safe_run(ctx, [exe, "-u", login_ep, "--data", '{"email":"a@a.test","password":"x"}',
-                                 "--headers", "Content-Type: application/json", "-p", "email", *targeted], t_each)
+                                 "--headers", "Content-Type: application/json", "-p", "email",
+                                 *targeted, *dbms_args], t_each)
 
         # 2) Broad pass over everything the crawl discovered, for parameters we didn't anticipate.
         candidates = [u for u in pick_injection_candidates(ctx.crawled_urls, 40 if ctx.profile == "full" else 20)
@@ -556,6 +578,33 @@ class SqlmapScanner(Scanner):
         elif not (search_ep or login_ep):
             self._safe_run(ctx, [exe, "-u", ctx.base_url, "--crawl", "2", "--forms", *broad], t_each)
         return parse_sqlmap_csv(results.read_text()) if results.exists() else []
+
+    @staticmethod
+    def _detect_dbms(ctx, search_ep, login_ep):
+        """Send one quote-breaking request to each known endpoint and read the backend DBMS off the SQL
+        error it provokes, so sqlmap can be pinned to the right DBMS instead of mis-fingerprinting it."""
+        probes = []
+        if search_ep:
+            probes.append(("GET", search_ep + "%27", None))          # q=test' -> SQL error
+        if login_ep:
+            probes.append(("POST", login_ep, {"email": "a@a.test'", "password": "x"}))
+        if not probes:
+            return None
+        try:
+            with httpx.Client(timeout=10, follow_redirects=True, verify=False,  # nosec B501 - error probe
+                              headers=dict(ctx.request.auth_headers)) as c:
+                for method, url, body in probes:
+                    try:
+                        r = c.post(url, json=body) if method == "POST" else c.get(url)
+                    except httpx.HTTPError:
+                        continue
+                    text = r.text[:4000]
+                    for name, rx in _DBMS_SIGNS:
+                        if rx.search(text):
+                            return name
+        except httpx.HTTPError:
+            return None
+        return None
 
     @staticmethod
     def _safe_run(ctx, cmd, timeout):

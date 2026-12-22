@@ -38,16 +38,32 @@ def _merge_evidence(cur: Finding, f: Finding) -> None:
     cur.evidence = (cur.evidence.rstrip() + "\n" + item) if cur.evidence else item
 
 
+# Our own checks author cleaner titles and better-calibrated severities than third-party scanners,
+# so when the same issue is reported by several tools, let our check drive the headline rather than
+# letting nikto's raw string ("Suggested security header missing: referrer-policy.") and its default
+# severity win just because its number is higher.
+_HEADLINE_TOOL_RANK = {"http_checks": 3, "webprobe": 3}
+
+
+def _headline_key(f: Finding) -> tuple:
+    # (tool tier, severity): a first-party check outranks a third-party scanner for the headline,
+    # and within the same tier the more severe member wins.
+    return (_HEADLINE_TOOL_RANK.get(f.tool, 1), f.severity.rank)
+
+
 def _fold(cur: Finding, f: Finding) -> None:
-    """Fold finding f into cur: keep the worst severity/confidence, union identifiers and sources,
-    and retain every distinct finding's evidence as a sub-item."""
+    """Fold finding f into cur: take the headline (title/severity/location) from the most authoritative
+    member, union identifiers and sources, and retain every distinct finding's evidence as a sub-item."""
     _merge_evidence(cur, f)
-    if f.severity.rank > cur.severity.rank:
-        # a more severe member drives the headline (so a HIGH confidential file isn't hidden
-        # behind a lower-severity directory listing it merged into)
+    if _headline_key(f) > _headline_key(cur):
+        # a first-party / more-severe member drives the headline (so a HIGH confidential file isn't
+        # hidden behind a lower-severity directory listing, and nikto's raw title/severity never
+        # overrides our own check's clean one)
         cur.severity = f.severity
         if f.title:
             cur.title = f.title
+        if f.description:
+            cur.description = f.description
         if f.location and (f.location.url or f.location.file or f.location.host):
             cur.location = f.location
     if CONF_RANK[f.confidence.value] > CONF_RANK[cur.confidence.value]:
@@ -442,6 +458,14 @@ def _is_tool_self(f: Finding) -> bool:
     return bool(_TOOL_SELF.search(f.title + " " + (f.description or "")))
 
 
+# Fixed-rule matchers for well-understood web findings, decided in code (deterministically) so their
+# verdict never changes run to run and they are never sent to the LLM.
+_CORS_RX = _re.compile(
+    r"\bcors\b|cross.origin resource sharing|access.control.allow.origin|arbitrary\s+origin|"
+    r"cross.?domain\s+misconfig", _re.I)
+_INFO_HEADER_RX = _re.compile(r"\bx-recruiting\b|x-powered-by|\bvia\b header|x-aspnet|x-generator", _re.I)
+
+
 def prefilter_tool_self(findings: list[Finding], log=print) -> int:
     """Mark findings about the scanner's OWN tooling ("ZAP is out of date") as false positives
     BEFORE merge, so they land in the FP appendix on their own and can never be folded into a real
@@ -496,6 +520,40 @@ def heuristic_triage(findings: list[Finding], log=print) -> int:
                              "not a missing HSTS header.")
             flagged += 1
             continue
+        blob = f"{f.title} {f.description or ''} {f.evidence or ''}"
+        # Session ID in a socket.io / engine.io transport URL: the 'sid' there is a transport handshake
+        # id, not a user's login session, so exposing it in the URL is not a session-management flaw.
+        if _re.search(r"session\s*id.*url|url.*session\s*id|session id in url", blob, _re.I) \
+                and _re.search(r"/socket\.io/|/sockjs|[?&](sid|eio|transport)=", url_l):
+            f.status = "likely_false_positive"
+            f.triage_outcome = "false_positive"
+            f.triage_note = ("The 'sid' in this URL is a socket.io/engine.io transport handshake id, not a "
+                             "user login session, so exposing it in the URL is not a session-management risk.")
+            flagged += 1
+            continue
+        # CORS that reflects arbitrary origins WITHOUT allowing credentials is a real misconfiguration
+        # but low impact on its own (the browser attaches no cookies/credentials to the cross-origin
+        # read). Decide it in code so the verdict never flip-flops: a true finding, capped at LOW.
+        if _CORS_RX.search(blob) and not _re.search(
+                r"allow-credentials:\s*true|credentials\s+are\s+allowed|with\s+credentials", blob, _re.I):
+            if f.severity.rank > Severity.low.rank:
+                f.severity = Severity.low
+                f.triage_outcome = "downgraded"
+            else:
+                f.triage_outcome = "confirmed"
+            f.triage_note = ("Arbitrary origins are reflected, but credentials are not allowed, so the browser "
+                             "will not attach cookies or credentials to the cross-origin read and only data "
+                             "already available without authentication is exposed. A real misconfiguration worth "
+                             "fixing, but low impact on its own.")
+            continue
+        # Purely informational response headers (e.g. X-Recruiting) disclose a minor implementation
+        # detail and carry no direct security impact — a true finding, but INFO, not LOW.
+        if _INFO_HEADER_RX.search(blob) and f.severity.rank <= Severity.low.rank:
+            f.severity = Severity.info
+            f.triage_outcome = "confirmed"
+            f.triage_note = f.triage_note or ("Informational header disclosing a minor implementation detail; "
+                                              "no direct security impact.")
+            continue
         file = f.location.file or ""
         # placeholder / example secrets are the #1 false positive
         if f.category == "secret":
@@ -535,6 +593,10 @@ def heuristic_triage(findings: list[Finding], log=print) -> int:
                 f.triage_note = f.triage_note or "In documentation/sample/lockfile — an example value, not a live credential."
                 flagged += 1
                 continue
+    # every finding the deterministic rules sent to the FP appendix is a false-positive outcome
+    for f in findings:
+        if f.status == "likely_false_positive" and not f.triage_outcome:
+            f.triage_outcome = "false_positive"
     if flagged:
         log(f"heuristic triage flagged {flagged} likely false positive(s) (placeholders / test code)")
     return flagged
@@ -586,18 +648,21 @@ def attach_snippets(findings: list[Finding], source_dir, context: int = 3) -> in
 
 
 # ------------------------------------------------------------------ LLM triage
-TRIAGE_SYSTEM = """You are an application-security triage assistant. For each finding decide whether it is likely a
-false positive given ONLY the evidence and code context provided. Be conservative: only mark likely_false_positive when
-the evidence clearly shows the issue is not exploitable (test code, sanitised input, dead code, placeholder secret, etc.).
+TRIAGE_SYSTEM = """You are an application-security triage assistant. For each finding, choose exactly one outcome
+given ONLY the evidence and code context provided:
+- "confirmed": the finding is real and its severity is right.
+- "downgraded": the finding is real but its impact is lower than stated; say the severity it should be
+  (one of critical/high/medium/low/info).
+- "false_positive": the EVIDENCE ITSELF is wrong — the issue is not actually present (test/dead code,
+  sanitised input, a placeholder secret, the detector misfired). A real-but-low-impact issue is NOT a
+  false positive; it is "downgraded". Reserve "false_positive" for when the evidence does not hold up.
 
 Rules for the note, which goes into a client report:
 - Judge only on the evidence shown. Do NOT use outside knowledge about what the target is or who runs it, and never
   describe the target as a demo, example, training, practice or intentionally-vulnerable app — that is not for you to assume.
-- State impact precisely. A wildcard CORS policy (Access-Control-Allow-Origin: *) WITHOUT Access-Control-Allow-Credentials
-  is not exploitable on its own, because the browser will not attach cookies or credentials to the cross-origin read;
-  do not call such a finding "exploitable".
-- Keep it factual and specific to this finding's evidence.
-Return a JSON array with one object per finding: {"id": str, "likely_false_positive": bool, "note": str (max 40 words)}."""
+- State impact precisely and keep it factual and specific to this finding's evidence.
+Return a JSON array with one object per finding:
+{"id": str, "outcome": "confirmed"|"downgraded"|"false_positive", "severity": str (only when downgraded), "note": str (max 40 words)}."""
 
 
 def _code_context(f: Finding, source_dir: Path | None, radius: int = 6) -> str:
@@ -616,7 +681,11 @@ def llm_triage(findings: list[Finding], settings: Settings, source_dir: Path | N
     llm = LLM(settings)
     if not (settings.llm_triage and llm.enabled):
         return
-    candidates = [f for f in findings if f.tool in ("semgrep", "bandit", "gitleaks", "nikto", "zap", "nuclei")
+    # only findings the deterministic rules did NOT already decide (triage_outcome still unset) are
+    # sent to the model, so well-understood classes have a fixed verdict and never flip-flop.
+    candidates = [f for f in findings
+                  if not f.triage_outcome and not f.user_verdict
+                  and f.tool in ("semgrep", "bandit", "gitleaks", "nikto", "zap", "nuclei")
                   and f.severity.rank >= Severity.medium.rank][: settings.llm_max_findings_to_triage]
     for i in range(0, len(candidates), 5):
         batch = candidates[i:i + 5]
@@ -624,7 +693,8 @@ def llm_triage(findings: list[Finding], settings: Settings, source_dir: Path | N
                     "location": f.location.short(), "description": f.description[:500], "evidence": f.evidence[:500],
                     "code": _code_context(f, source_dir)} for f in batch]
         try:
-            verdicts = llm.complete_json(TRIAGE_SYSTEM, json.dumps(payload, indent=1), max_tokens=1200)
+            # temperature 0: the same evidence must always produce the same verdict
+            verdicts = llm.complete_json(TRIAGE_SYSTEM, json.dumps(payload, indent=1), max_tokens=1200, temperature=0.0)
         except LLMError as e:
             log(f"triage: {e}")
             return
@@ -634,8 +704,20 @@ def llm_triage(findings: list[Finding], settings: Settings, source_dir: Path | N
             if not v:
                 continue
             f.triage_note = str(v.get("note", ""))[:400]
-            if v.get("likely_false_positive") is True:
+            outcome = str(v.get("outcome", "")).lower()
+            if outcome == "false_positive" or v.get("likely_false_positive") is True:
                 f.status = "likely_false_positive"
+                f.triage_outcome = "false_positive"
+            elif outcome == "downgraded":
+                sev_str = str(v.get("severity", "")).strip().lower()
+                new_sev = Severity.parse(sev_str) if sev_str in {s.value for s in Severity} else None
+                if new_sev and new_sev.rank < f.severity.rank:  # only ever lower, never raise, on a note
+                    f.severity = new_sev
+                    f.triage_outcome = "downgraded"
+                else:  # no explicit lower severity given -> keep it as a confirmed finding, unchanged
+                    f.triage_outcome = "confirmed"
+            else:
+                f.triage_outcome = "confirmed"
 
 
 def executive_summary(meta: dict, findings: list[Finding], settings: Settings) -> str:

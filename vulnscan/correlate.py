@@ -160,6 +160,13 @@ def _subsume_disclosures(findings: list[Finding]) -> list[Finding]:
     return [f for f in findings if id(f) not in drop]
 
 
+def _cwe_compatible(a: Finding, b: Finding) -> bool:
+    """True when two findings can be the same issue by CWE: one carries no CWE, or they share one.
+    Two findings with non-empty, disjoint CWE sets (e.g. CWE-200 vs CWE-1104) are different issues."""
+    ca, cb = set(a.cwe or []), set(b.cwe or [])
+    return not ca or not cb or bool(ca & cb)
+
+
 def merge(findings: list[Finding]) -> list[Finding]:
     """De-duplicate findings. Pass 1: fold exact fingerprint matches (same tool/rule/location,
     and identical CVEs across tools). Pass 2: collapse the same well-known web issue reported by
@@ -180,12 +187,18 @@ def merge(findings: list[Finding]) -> list[Finding]:
     for f in by_fp.values():
         ct = _canonical_type(f)
         lk = _location_key(f, sitewide=ct in _SITEWIDE) if ct else ""
-        if ct and lk:
+        # Never canonical-collapse a finding already flagged as a false positive (e.g. a tool-self
+        # "ZAP is out of date" alert that happens to sit on /api-docs) into a real target finding.
+        if ct and lk and f.status != "likely_false_positive":
             key = (ct, lk)
-            if key in kept:
-                _fold(kept[key], f)
+            existing = kept.get(key)
+            # Two findings that merely share a URL but describe different weaknesses (disjoint CWEs)
+            # are different issues and must stay separate, even inside the same canonical class.
+            if existing is not None and _cwe_compatible(existing, f):
+                _fold(existing, f)
                 continue
-            kept[key] = f
+            if existing is None:
+                kept[key] = f
         merged.append(f)
     # Fold co-located private-IP / info-disclosure findings into the real exposure at that URL
     merged = _subsume_disclosures(merged)
@@ -425,6 +438,26 @@ _TOOL_SELF = _re.compile(
     _re.I)
 
 
+def _is_tool_self(f: Finding) -> bool:
+    return bool(_TOOL_SELF.search(f.title + " " + (f.description or "")))
+
+
+def prefilter_tool_self(findings: list[Finding], log=print) -> int:
+    """Mark findings about the scanner's OWN tooling ("ZAP is out of date") as false positives
+    BEFORE merge, so they land in the FP appendix on their own and can never be folded into a real
+    target finding that happens to share a URL (e.g. ZAP's out-of-date alert attached to /api-docs
+    being joined to the Swagger-exposure finding)."""
+    n = 0
+    for f in findings:
+        if not f.user_verdict and f.status != "likely_false_positive" and _is_tool_self(f):
+            f.status = "likely_false_positive"
+            f.triage_note = f.triage_note or "Describes the scanner's own tooling, not the scanned target."
+            n += 1
+    if n:
+        log(f"flagged {n} scanner-self finding(s) before merge")
+    return n
+
+
 def heuristic_triage(findings: list[Finding], log=print) -> int:
     """Flag obvious false positives without needing a model: placeholder/example secrets and
     pattern findings that live in test/example/mock code. Keeps the real signal, cuts the noise."""
@@ -432,8 +465,10 @@ def heuristic_triage(findings: list[Finding], log=print) -> int:
     for f in findings:
         if f.user_verdict:  # never override a human decision
             continue
+        if f.status == "likely_false_positive":  # already handled (e.g. tool-self prefilter before merge)
+            continue
         # findings about the scanner's own tooling ("ZAP is out of date") are not the target's bugs
-        if _TOOL_SELF.search(f.title + " " + (f.description or "")):
+        if _is_tool_self(f):
             f.status = "likely_false_positive"
             f.triage_note = f.triage_note or "Describes the scanner's own tooling, not the scanned target."
             flagged += 1

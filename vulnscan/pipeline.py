@@ -307,6 +307,8 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
             if excluded_count:
                 progress.log(f"excluded {excluded_count} finding(s) in ignored paths (fixtures/vendored/.vulnscanignore)")
         raw_count = len(findings)
+        from .correlate import prefilter_tool_self
+        prefilter_tool_self(findings, progress.log)  # drop scanner-self findings BEFORE merge
         findings = merge(findings)
         enrich(findings, settings, progress.log)
         attach_guidance(findings)

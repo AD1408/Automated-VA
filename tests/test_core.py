@@ -204,6 +204,43 @@ def test_private_ip_folds_into_colocated_exposure():
     assert "nikto" in folded.sources                              # tool credited
 
 
+def test_tool_self_not_merged_into_real_finding():
+    """'ZAP is out of date' attached to /api-docs must NOT fold into the Swagger exposure: it is
+    flagged as a scanner-self FP before merge and stays its own (appendix) finding."""
+    from vulnscan.correlate import prefilter_tool_self
+    url = "https://shop.test/api-docs"
+    swagger = Finding(title="API documentation / Swagger exposed", tool="webprobe", severity=Severity.low,
+                      cwe=["CWE-200"], owasp=["A02:2025"], location=Location(url=url))
+    zap_ood = Finding(title="ZAP is out of date", tool="zap", severity=Severity.medium, cwe=["CWE-1104"],
+                      references=["https://www.zaproxy.org/download/"], location=Location(url=url))
+    findings = [swagger, zap_ood]
+    prefilter_tool_self(findings)
+    out = merge(findings)
+    sw = next(f for f in out if "Swagger" in f.title)
+    assert sw.cwe == ["CWE-200"]                                   # ZAP's CWE-1104 did not leak in
+    assert "A03:2025" not in sw.owasp                              # nor its A03 mapping
+    assert "zap" not in sw.sources                                 # nor zap as a source
+    assert not any("zaproxy.org" in r for r in sw.references)      # nor the ZAP download link
+    ood = next(f for f in out if "out of date" in f.title.lower())
+    assert ood.status == "likely_false_positive"                   # still in the FP appendix, on its own
+
+
+def test_merge_keeps_disjoint_cwe_findings_separate():
+    """Two findings in the same canonical class on the same URL but with disjoint CWEs are different
+    issues (CWE-200 vs CWE-1104) and must not be merged just because they share a URL."""
+    url = "https://shop.test/api-docs"
+    a = Finding(title="API documentation / Swagger exposed", tool="webprobe", severity=Severity.low,
+                cwe=["CWE-200"], location=Location(url=url))
+    b = Finding(title="Swagger UI uses an outdated component", tool="nuclei", severity=Severity.medium,
+                cwe=["CWE-1104"], location=Location(url=url))
+    assert len(merge([a, b])) == 2
+    # but when one side has no CWE they are still allowed to collapse
+    c = Finding(title="API documentation / Swagger exposed", tool="webprobe", severity=Severity.low,
+                cwe=["CWE-200"], location=Location(url=url))
+    d = Finding(title="OpenAPI spec reachable", tool="nikto", severity=Severity.low, location=Location(url=url))
+    assert len(merge([c, d])) == 1
+
+
 def test_private_ip_on_other_url_stays_separate():
     """A disclosure on a different url must NOT be folded into an unrelated exposure."""
     expo = Finding(title="Admin application configuration readable without authentication",

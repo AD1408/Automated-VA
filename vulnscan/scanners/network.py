@@ -142,6 +142,17 @@ class OpenVASScanner(Scanner):
     heavy = True
     description = "Deep network vulnerability scan (Greenbone Community Edition)"
 
+    def applicable(self, ctx):
+        ok, why = super().applicable(ctx)
+        if not ok:
+            return ok, why
+        # Decide up front, before the scan reaches this scanner's stage: if the Greenbone socket is not
+        # mounted there is nothing to connect to, so skip immediately instead of sitting in the queue.
+        if not Path(ctx.settings.gvm_socket).exists():
+            return False, ("Greenbone socket is not mounted into the worker — start Greenbone and bring the "
+                           "stack up with both compose files (scripts/openvas.sh up, or scripts/up.sh / up.ps1).")
+        return True, ""
+
     def run(self, ctx):
         try:
             from gvm.connections import UnixSocketConnection

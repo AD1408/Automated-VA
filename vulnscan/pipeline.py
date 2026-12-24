@@ -217,6 +217,24 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
                 raise IngestError(f"{ctx.base_url} is not reachable: {ctx.recon.get('error', 'no response')}")
             progress.log(f"reachable (HTTP {ctx.recon.get('status')}), server: {ctx.recon.get('server') or '-'}, "
                          f"title: {ctx.recon.get('title') or '-'}")
+            # Automated login so scanners test the app behind its login page, not just the login form.
+            if req.auth:
+                from .auth import establish_session
+                hdrs, ok = establish_session(req.auth, progress.log)
+                if hdrs:
+                    req.auth_headers = {**req.auth_headers, **hdrs}
+                    ctx.recon.update(fingerprint_url(ctx.base_url, req.auth_headers))  # refresh final_url with the session
+                ctx.recon["authenticated"] = bool(hdrs and ok)
+            # Coverage check: if the scan still lands on a login page, warn loudly — results then cover
+            # only the login page, not the application behind it, and the report must say so up front.
+            final_url = ctx.recon.get("final_url") or ctx.base_url
+            marker = ((req.auth.login_marker if req.auth else "") or "login").lower()
+            if marker in urlparse(final_url).path.lower() and not ctx.recon.get("authenticated"):
+                warn = ("Scan could not get past authentication: the target redirects to a login page "
+                        f"({final_url}). Results cover the login page only, not the application behind it."
+                        + ("" if req.auth else " Provide login details so the scan can reach authenticated pages."))
+                ctx.recon["coverage_warning"] = warn
+                progress.log("WARNING: " + warn)
         with progress.lock:
             progress.data["recon"] = ctx.recon
         # ---------------------------------------------------------------- plan
@@ -333,6 +351,8 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
         findings = prioritise(findings)
         meta = {"scan_id": scan_id, "target": req.label or req.target, "kind": kind.value, "profile": ctx.profile,
                 "base_url": ctx.base_url, "build": build_tag(),
+                "coverage_warning": ctx.recon.get("coverage_warning"),
+                "authenticated": bool(ctx.recon.get("authenticated")),
                 "started_at": datetime.fromtimestamp(progress.data["started_at"], timezone.utc).isoformat(),
                 "finished_at": datetime.now(timezone.utc).isoformat(),
                 # remember where the ingested source lives so post-scan remediation can patch it
@@ -428,7 +448,15 @@ def rescore_result(result: dict) -> dict:
 def build_result(meta, recon, tool_runs, findings, summary_text, funnel=None) -> dict:
     from .owasp import COVERAGE, OWASP_LLM_TOP10, OWASP_TOP10
     open_f = [f for f in findings if f.status == "open"]
-    counts = {s.value: sum(1 for f in open_f if f.severity == s) for s in Severity}
+    # Headline counts/risk cover CONFIRMED findings only; unconfirmed version-based matches are listed
+    # but counted separately so they can't manufacture a wall of criticals the scan never verified.
+    confirmed_open = [f for f in open_f if not f.unconfirmed]
+    counts = {s.value: sum(1 for f in confirmed_open if f.severity == s) for s in Severity}
+    unconfirmed_open = sum(1 for f in open_f if f.unconfirmed)
+    # Core scanners whose failure means the report is incomplete — surfaced at the top of the report.
+    _CORE = {"zap", "nuclei", "nmap", "sqlmap", "openvas", "http_checks", "webprobe"}
+    incomplete = [{"tool": r.tool, "reason": (r.reason or r.status.value)}
+                  for r in tool_runs if r.tool in _CORE and r.status == ToolStatus.failed]
     ran_ok = {r.tool for r in tool_runs if r.status == ToolStatus.ok}
     coverage = {}
     for cat, name in {**OWASP_TOP10, **OWASP_LLM_TOP10}.items():
@@ -442,8 +470,10 @@ def build_result(meta, recon, tool_runs, findings, summary_text, funnel=None) ->
     return {
         "meta": meta,
         "recon": recon,
-        "summary": {"counts": counts, "total_open": len(open_f), "likely_false_positives": len(findings) - len(open_f),
-                    "risk": worst, "executive_summary": summary_text,
+        "summary": {"counts": counts, "total_open": len(confirmed_open), "unconfirmed_open": unconfirmed_open,
+                    "likely_false_positives": len(findings) - len(open_f),
+                    "risk": worst, "executive_summary": summary_text, "incomplete": incomplete,
+                    "coverage_warning": meta.get("coverage_warning"),
                     "tools_ok": sorted(ran_ok), "tools_total": len(tool_runs),
                     "funnel": funnel or {},
                     "accuracy": accuracy_summary(findings)},

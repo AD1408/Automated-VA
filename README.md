@@ -72,6 +72,35 @@ Profiles: **quick** (minutes), **standard** (adds active web scanning + AI check
   ```
 * **MCP** (VS Code Copilot Chat / Claude / Cursor): see [docs/MCP.md](docs/MCP.md). `.vscode/mcp.json` is preconfigured.
 
+### Authenticated (logged-in) scanning
+
+Most of an app's real vulnerabilities (injection, XSS, IDOR, file upload…) sit **behind the login page**.
+Give the scan an `auth` block and it logs in once, captures the session cookie, and passes it to every
+web scanner (ZAP spider + active scan, sqlmap, the HTTP checks) — carrying across any CSRF/hidden fields
+the login form needs. If the scan still lands on a login page, the report shows a warning banner instead
+of pretending the app was tested.
+
+Example against the bundled DVWA (`docker compose --profile targets up -d dvwa`, then set its security to
+Low once in the browser at http://localhost:8081). Scan it by its service name so the worker can reach it:
+
+```bash
+curl -s -X POST http://localhost:8000/api/scans -H "Content-Type: application/json" -d '{
+  "target": "http://dvwa",
+  "profile": "full",
+  "auth": {
+    "login_url": "http://dvwa/login.php",
+    "username": "admin",
+    "password": "password",
+    "username_field": "username",
+    "password_field": "password",
+    "extra_fields": {"Login": "Login"},
+    "success_contains": "Logout",
+    "login_marker": "login",
+    "extra_cookies": {"security": "low"}
+  }
+}'
+```
+
 ## Optional add-ons
 
 * **Prompt Guard 2**: accept Meta's licence on the [model page](https://huggingface.co/meta-llama/Llama-Prompt-Guard-2-86M), put a **Read** token in `.env` as `HF_TOKEN`, then `docker compose up -d`.

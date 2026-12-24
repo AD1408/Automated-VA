@@ -73,9 +73,9 @@ services:
       -config api.addrs.addr.name=.* -config api.addrs.addr.regex=true
       -config connection.timeoutInSecs=30
     environment:
-      _JAVA_OPTIONS: "-Xmx3g"
+      _JAVA_OPTIONS: "-Xmx4g"
     shm_size: 1gb  # headless browser used by the DOM XSS / AJAX spider rules crashes with Docker's 64 MB default
-    mem_limit: 4g
+    mem_limit: 6g  # raised from 4g: the active scan + AJAX spider ran the JVM out of heap on larger apps
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped

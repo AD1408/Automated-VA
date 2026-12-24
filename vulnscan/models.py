@@ -105,6 +105,10 @@ class Finding(BaseModel):
     status: str = "open"  # open | likely_false_positive
     triage_outcome: str = ""  # "" (undecided) | confirmed | downgraded | false_positive
     triage_note: str = ""
+    # a version-based / unconfirmed match (e.g. nmap matching a CVE on a banner version). Kept in the
+    # report but excluded from the headline severity counts and executive summary until a tool confirms it.
+    unconfirmed: bool = False
+    verified_by_tool: bool = False  # the tool actively confirmed this (matcher hit, successful exploit)
     guidance: str = ""  # RAG-retrieved remediation guidance
     # --- accuracy model -------------------------------------------------
     confidence_score: int = 50  # 0-100, computed from multiple signals
@@ -170,6 +174,27 @@ class ScanRequest(BaseModel):
     cloud_provider: str | None = None
     # Optional auth for web scanning: extra headers e.g. {"Cookie": "..."}
     auth_headers: dict[str, str] = Field(default_factory=dict)
+    # Optional automated login so scanners test the app behind its login page, not just the login form.
+    auth: "WebAuth | None" = None
+
+
+class WebAuth(BaseModel):
+    """How to log in to the target so the scan reaches authenticated pages. The pipeline logs in once,
+    captures the session cookie(s), and passes them to every web scanner via auth_headers."""
+    login_url: str                       # e.g. http://dvwa/login.php
+    username: str = ""
+    password: str = ""
+    # form field names for the credentials (DVWA uses username/password; others differ)
+    username_field: str = "username"
+    password_field: str = "password"
+    # any extra hidden form fields to submit (e.g. DVWA's {"Login": "Login"})
+    extra_fields: dict[str, str] = Field(default_factory=dict)
+    # a substring expected in a successful post-login response (or absent on failure); used to verify login
+    success_contains: str = ""
+    # a substring whose presence means we are on the login page (used by the session watchdog + coverage check)
+    login_marker: str = "login"
+    # extra cookies to force on every request, e.g. DVWA's {"security": "low"}
+    extra_cookies: dict[str, str] = Field(default_factory=dict)
 
 
 class LLMEndpoint(BaseModel):

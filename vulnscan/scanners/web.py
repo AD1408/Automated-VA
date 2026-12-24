@@ -225,13 +225,24 @@ def parse_nuclei(lines: list[str]) -> list[Finding]:
         cves = [c.upper() for c in (cls.get("cve-id") or []) if c]
         cwes = [c.upper() for c in (cls.get("cwe-id") or []) if c]
         refs = info.get("reference") or []
+        # Build evidence that makes the match self-evident to triage: nuclei only emits a result when a
+        # template matcher/extractor fires, so spell that out (otherwise triage sees an empty evidence
+        # string and wrongly calls a confirmed finding — e.g. "DVWA Default Login" — a false positive).
+        parts = []
+        if r.get("extracted-results"):
+            parts.append("extracted: " + ", ".join(r["extracted-results"])[:300])
+        if r.get("matcher-name"):
+            parts.append("matcher: " + str(r["matcher-name"]))
+        if r.get("matched-at"):
+            parts.append("matched-at: " + str(r["matched-at"]))
+        evidence = "; ".join(parts) or "nuclei template matcher fired (the tool confirmed this condition)"
         out.append(Finding(
             title=info.get("name") or r.get("template-id", ""), severity=Severity.parse(info.get("severity")),
             confidence=Confidence.high, tool="nuclei", rule_id=r.get("template-id", ""), category="web",
             description=info.get("description", "") or "", remediation=info.get("remediation", "") or "",
             references=refs if isinstance(refs, list) else [refs], cve=cves, cwe=cwes,
-            cvss=cls.get("cvss-score"),
-            evidence=", ".join(r.get("extracted-results") or [])[:500] or r.get("matcher-name", "") or "",
+            cvss=cls.get("cvss-score"), verified_by_tool=True,
+            evidence=evidence[:500],
             location=Location(url=r.get("matched-at") or r.get("host")),
         ))
     return out

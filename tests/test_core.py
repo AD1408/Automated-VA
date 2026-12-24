@@ -249,6 +249,59 @@ def test_outdated_js_detection():
     assert detect_outdated_js('<script src="/jquery-3.7.1.min.js">', L(url="x"), "http_checks") == []
 
 
+def test_nmap_collapses_version_cves_into_one_unconfirmed():
+    from vulnscan.scanners.network import parse_nmap_xml
+    out = ("CVE-2021-1234\t9.8\nCVE-2021-5678\t7.5\nCVE-2021-9012\t5.0")
+    xml = ('<nmaprun><host><address addr="10.0.0.1" addrtype="ipv4"/><ports>'
+           '<port protocol="tcp" portid="80"><state state="open"/>'
+           '<service name="http" product="Apache httpd" version="2.4.25"/>'
+           f'<script id="vulners" output="{out}"/></port></ports></host></nmaprun>')
+    findings, _ = parse_nmap_xml(xml, http_ports={80})
+    cve_findings = [f for f in findings if f.cve]
+    assert len(cve_findings) == 1                      # collapsed, not three separate CVEs
+    f = cve_findings[0]
+    assert f.unconfirmed is True
+    assert set(f.cve) == {"CVE-2021-1234", "CVE-2021-5678", "CVE-2021-9012"}
+    assert "3 known CVEs" in f.title and f.severity == Severity.critical  # top CVSS drives the shown severity
+
+
+def test_unconfirmed_excluded_from_summary_counts():
+    from vulnscan.correlate import executive_summary
+    findings = [
+        Finding(title="Outdated Apache httpd: 50 known CVEs", tool="nmap", severity=Severity.critical,
+                unconfirmed=True, location=Location(host="h", port=80)),
+        Finding(title="Missing Content-Security-Policy header", tool="http_checks", severity=Severity.medium,
+                location=Location(url="http://h/")),
+    ]
+    txt = executive_summary({"target": "h"}, findings, Settings())
+    assert "0 critical" in txt and "1 medium" in txt       # the unconfirmed critical is not counted
+    assert "unconfirmed" in txt.lower()
+
+
+def test_tool_verified_findings_protected():
+    from vulnscan.correlate import _verified_by_tool
+    assert _verified_by_tool(Finding(title="DVWA Default Login", tool="nuclei", rule_id="dvwa-default-login"))
+    assert _verified_by_tool(Finding(title="SQLi", tool="sqlmap", rule_id="sqli"))
+    assert _verified_by_tool(Finding(title="auth bypass", tool="webprobe", rule_id="sqli-auth-bypass"))
+    assert not _verified_by_tool(Finding(title="Missing header", tool="nikto", rule_id="x"))
+
+
+def test_nuclei_evidence_is_populated_and_verified():
+    from vulnscan.scanners.web import parse_nuclei
+    line = json.dumps({"template-id": "dvwa-default-login", "matched-at": "http://dvwa/login.php",
+                       "matcher-name": "default-creds", "info": {"name": "DVWA Default Login", "severity": "high"}})
+    out = parse_nuclei([line])
+    assert len(out) == 1
+    assert out[0].evidence and out[0].verified_by_tool is True
+    assert "login.php" in out[0].evidence
+
+
+def test_login_hidden_fields_parsed():
+    from vulnscan.auth import _hidden_fields
+    html = '<form><input type="hidden" name="user_token" value="abc123"><input name="username"></form>'
+    assert _hidden_fields(html) == {"user_token": "abc123"}
+
+
 def test_dbms_signature_detection():
     """A SQLite error string in a response is recognised, so sqlmap can be pinned with --dbms."""
     from vulnscan.scanners.web import _DBMS_SIGNS

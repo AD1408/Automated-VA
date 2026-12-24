@@ -65,8 +65,20 @@
     <span class="risk" style="background: {{ sev_colors.get(r.summary.risk, '#067647') }}">Overall risk: {{ r.summary.risk }}</span>
   </section>
 
+  {% if r.summary.coverage_warning %}
+  <div style="margin:16px 0;padding:12px 16px;border:2px solid #b42318;border-radius:8px;background:#fff4f3;color:#7a1710">
+    <b>⚠ Scan could not get past authentication.</b> {{ r.summary.coverage_warning }}
+  </div>
+  {% endif %}
+  {% if r.summary.incomplete %}
+  <div style="margin:16px 0;padding:12px 16px;border:2px solid #b54708;border-radius:8px;background:#fffaf0;color:#7a4510">
+    <b>⚠ Scan incomplete.</b> {% for t in r.summary.incomplete %}{{ t.tool }} failed ({{ t.reason }}){% if not loop.last %}; {% endif %}{% endfor %}. Findings in the affected areas may be missing.
+  </div>
+  {% endif %}
+
   <h2>1. Executive summary</h2>
   <div class="summary">{{ r.summary.executive_summary }}</div>
+  {% if r.summary.unconfirmed_open %}<p class="muted">{{ r.summary.unconfirmed_open }} unconfirmed, version-based match(es) (e.g. banner-based CVE lookups) are listed in the findings but excluded from the counts above until a tool confirms them.</p>{% endif %}
 
   <h2>2. Findings at a glance</h2>
   <div class="tiles">

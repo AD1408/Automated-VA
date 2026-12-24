@@ -56,22 +56,40 @@ def parse_nmap_xml(xml_text: str, http_ports: set[int] | None = None) -> tuple[l
                 location=Location(host=hostname, port=pnum, component=sname, version=product or None),
                 remediation="Close the port or restrict it with a firewall/security group if it does not need to be public." if pnum in RISKY_PORTS else "",
             ))
+            # Collapse vulners' version-matched CVEs into ONE unconfirmed finding per service, instead of
+            # emitting dozens of low-confidence CVEs that would otherwise dominate the severity counts and
+            # the executive summary. These are banner-version matches: the distro may have back-ported the
+            # fix without bumping the version, and many CVEs apply only when a specific module is enabled.
+            cves: list[tuple[str, float]] = []
+            seen = set()
             for script in port.findall("script[@id='vulners']"):
-                seen = set()
                 for cve, score in CVE_LINE.findall(script.get("output", "")):
                     if cve in seen:
                         continue
                     seen.add(cve)
-                    findings.append(Finding(
-                        title=f"{cve} in {product or sname} on port {pnum}",
-                        severity=Severity.parse(float(score)), confidence=Confidence.low, tool="nmap",
-                        rule_id=cve, category="network", cve=[cve], cvss=float(score),
-                        description=f"The detected version ({product}) is listed as affected by {cve}. "
-                                    "Version-based match - confirm with OpenVAS or the vendor advisory.",
-                        references=[f"https://nvd.nist.gov/vuln/detail/{cve}"],
-                        location=Location(host=hostname, port=pnum, component=sname, version=product or None),
-                        remediation=f"Upgrade {product or sname} to a version that fixes {cve}.",
-                    ))
+                    cves.append((cve, float(score)))
+            if cves:
+                cves.sort(key=lambda x: -x[1])
+                top = cves[0][1]
+                ids = [c for c, _ in cves]
+                shown = ", ".join(f"{c} (CVSS {s})" for c, s in cves[:15])
+                findings.append(Finding(
+                    title=f"Outdated {product or sname} on port {pnum}: {len(cves)} known CVEs (version-based, unconfirmed)",
+                    severity=Severity.parse(top), confidence=Confidence.low, tool="nmap",
+                    rule_id=f"outdated-service-{sname}-{pnum}", category="network", cve=ids[:60], cvss=top,
+                    unconfirmed=True,
+                    description=(f"nmap matched {len(cves)} CVE(s) against the detected version '{product}' by its "
+                                 "banner alone. Banner matches are UNCONFIRMED: the distribution may have "
+                                 "back-ported security fixes without changing the version string, and many of "
+                                 "these CVEs apply only when a specific module (mod_proxy, mod_lua, HTTP/2, ...) "
+                                 "is enabled, which was not checked. Treat as a strong signal to update, and "
+                                 "confirm individual CVEs with OpenVAS or a version-aware authenticated check."),
+                    evidence=f"Top CVEs by CVSS: {shown}" + (f" … and {len(cves) - 15} more" if len(cves) > 15 else ""),
+                    references=[f"https://nvd.nist.gov/vuln/detail/{ids[0]}"],
+                    location=Location(host=hostname, port=pnum, component=sname, version=product or None),
+                    remediation=(f"Upgrade {product or sname} to a current release. Before acting on any single CVE, "
+                                 "confirm it affects this build (enabled modules, distro backports)."),
+                ))
     return findings, services
 
 

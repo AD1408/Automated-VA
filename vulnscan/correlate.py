@@ -417,6 +417,8 @@ def risk_score(f: Finding) -> float:
     s = f.severity.rank * 22 + (f.confidence_score / 100) * 18 + (f.epss or 0) * 20 + (15 if f.kev else 0)
     if f.status == "likely_false_positive":
         s -= 60
+    if f.unconfirmed:  # keep unconfirmed, version-based matches below confirmed findings in the list
+        s -= 40
     return round(s, 1)
 
 
@@ -457,6 +459,18 @@ _TOOL_SELF = _re.compile(
 
 def _is_tool_self(f: Finding) -> bool:
     return bool(_TOOL_SELF.search(f.title + " " + (f.description or "")))
+
+
+def _verified_by_tool(f: Finding) -> bool:
+    """True when the tool only emits this finding after actively confirming it — a nuclei template
+    matcher/extractor firing, a sqlmap-confirmed injection, a successful default-login or auth bypass.
+    The LLM may lower such a finding's severity but must never mark it a false positive."""
+    if f.verified_by_tool:
+        return True
+    if f.tool in ("sqlmap", "nuclei"):  # both report ONLY on a confirmed match / successful exploit
+        return True
+    rid = (f.rule_id or "").lower()
+    return any(k in rid for k in ("default-login", "auth-bypass", "sqli-", "reflected-xss"))
 
 
 # Fixed-rule matchers for well-understood web findings, decided in code (deterministically) so their
@@ -707,8 +721,14 @@ def llm_triage(findings: list[Finding], settings: Settings, source_dir: Path | N
             f.triage_note = str(v.get("note", ""))[:400]
             outcome = str(v.get("outcome", "")).lower()
             if outcome == "false_positive" or v.get("likely_false_positive") is True:
-                f.status = "likely_false_positive"
-                f.triage_outcome = "false_positive"
+                if _verified_by_tool(f):
+                    # the tool confirmed this (matcher hit / successful exploit) — the LLM may not drop it
+                    f.triage_outcome = "confirmed"
+                    f.triage_note = (f.triage_note + " (kept: confirmed by the tool itself)").strip()
+                    log(f"triage: kept tool-verified finding the model wanted to drop — {f.title[:60]}")
+                else:
+                    f.status = "likely_false_positive"
+                    f.triage_outcome = "false_positive"
             elif outcome == "downgraded":
                 sev_str = str(v.get("severity", "")).strip().lower()
                 new_sev = Severity.parse(sev_str) if sev_str in {s.value for s in Severity} else None
@@ -722,25 +742,38 @@ def llm_triage(findings: list[Finding], settings: Settings, source_dir: Path | N
 
 
 def executive_summary(meta: dict, findings: list[Finding], settings: Settings) -> str:
-    counts = {s.value: sum(1 for f in findings if f.severity == s and f.status == "open") for s in Severity}
-    # the headline risk is the worst open severity — the summary must agree with the report header
+    # Headline counts cover CONFIRMED open findings only. Unconfirmed, version-based matches (e.g. nmap's
+    # banner CVEs) are excluded so they can't manufacture a wall of criticals the scan never verified.
+    def _counts(fs):
+        return {s.value: sum(1 for f in fs if f.severity == s and f.status == "open") for s in Severity}
+    confirmed = [f for f in findings if not f.unconfirmed]
+    counts = _counts(confirmed)
     overall = next((s for s in ("critical", "high", "medium", "low") if counts[s]), "none")
-    top = [f for f in findings if f.status == "open"][:8]
+    top = [f for f in confirmed if f.status == "open"][:8]
+    unconf_open = sum(1 for f in findings if f.unconfirmed and f.status == "open")
+    unconf_note = (f" A further {unconf_open} unconfirmed, version-based match(es) are listed separately and "
+                   "are not counted here until confirmed." if unconf_open else "")
+    cov = (meta.get("coverage_warning") or "")
+    cov_note = (" " + cov) if cov else ""
     fallback = (f"Overall risk: {overall.upper()}. The scan of {meta['target']} produced {sum(counts.values())} open findings: "
                 f"{counts['critical']} critical, {counts['high']} high, {counts['medium']} medium, {counts['low']} low. "
-                + ("Priority items: " + "; ".join(f.title for f in top[:5]) + "." if top else "No significant issues were found."))
+                + ("Priority items: " + "; ".join(f.title for f in top[:5]) + "." if top else "No significant issues were found.")
+                + unconf_note + cov_note)
     llm = LLM(settings)
     if not llm.enabled:
         return fallback
     try:
         prompt = json.dumps({"target": meta["target"], "counts": counts, "overall_risk": overall,
+                             "coverage_warning": cov or None, "unconfirmed_version_matches": unconf_open,
                              "top_findings": [{"title": f.title, "severity": f.severity.value, "owasp": f.owasp + f.owasp_llm}
                                               for f in top]})
         text = llm.complete("You write concise executive summaries of security assessments for engineering managers. "
                             "Two short paragraphs, plain language, no markdown headings: overall risk, then the three "
                             "most important actions. State the overall risk using exactly the provided overall_risk "
                             "level as the headline severity — never downgrade it (if overall_risk is 'critical', say "
-                            "the overall risk is critical).", prompt, max_tokens=500)
+                            "the overall risk is critical). If coverage_warning is set, open with it as a caveat. "
+                            "Do not include unconfirmed_version_matches in the risk count; mention them only as "
+                            "unconfirmed if relevant.", prompt, max_tokens=500)
         return text.strip() or fallback
     except LLMError:
         return fallback

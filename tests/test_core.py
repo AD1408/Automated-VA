@@ -179,6 +179,14 @@ def test_merge_prefers_first_party_headline():
     assert len(rp) == 1
     assert rp[0].title == "Missing Referrer-Policy header"
     assert rp[0].severity == Severity.info
+    # priority order: http_checks/webprobe > zap/nuclei > nikto, regardless of severity numbers
+    zap = Finding(title="Cross-Domain Misconfiguration", tool="zap", severity=Severity.medium,
+                  location=Location(url="https://shop.test/"))
+    nik_cors = Finding(title="retrieved access-control-allow-origin header.", tool="nikto", severity=Severity.high,
+                       location=Location(url="https://shop.test/"))
+    out2 = merge([nik_cors, zap])
+    assert len(out2) == 1
+    assert out2[0].title == "Cross-Domain Misconfiguration"  # zap outranks nikto even though nikto said HIGH
 
 
 def test_cors_without_credentials_downgraded_not_fp():

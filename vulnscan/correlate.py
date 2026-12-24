@@ -39,16 +39,17 @@ def _merge_evidence(cur: Finding, f: Finding) -> None:
 
 
 # Our own checks author cleaner titles and better-calibrated severities than third-party scanners,
-# so when the same issue is reported by several tools, let our check drive the headline rather than
-# letting nikto's raw string ("Suggested security header missing: referrer-policy.") and its default
-# severity win just because its number is higher.
-_HEADLINE_TOOL_RANK = {"http_checks": 3, "webprobe": 3}
+# so when the same issue is reported by several tools, let the highest-priority tool drive the headline
+# rather than letting nikto's raw string ("Suggested security header missing: referrer-policy.") and its
+# default severity win just because its number is higher. Order: our own checks first (http_checks,
+# webprobe), then zap/nuclei, then nikto last; anything else sits in the middle.
+_HEADLINE_TOOL_RANK = {"http_checks": 4, "webprobe": 4, "zap": 3, "nuclei": 3, "nikto": 1}
 
 
 def _headline_key(f: Finding) -> tuple:
-    # (tool tier, severity): a first-party check outranks a third-party scanner for the headline,
-    # and within the same tier the more severe member wins.
-    return (_HEADLINE_TOOL_RANK.get(f.tool, 1), f.severity.rank)
+    # (tool tier, severity): the higher-priority tool authors the headline, and within the same tier
+    # the more severe member wins.
+    return (_HEADLINE_TOOL_RANK.get(f.tool, 2), f.severity.rank)
 
 
 def _fold(cur: Finding, f: Finding) -> None:

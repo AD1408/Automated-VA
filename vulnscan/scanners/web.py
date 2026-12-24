@@ -530,7 +530,9 @@ class SqlmapScanner(Scanner):
         results = ctx.artifact("sqlmap-results.csv")
         # --results-file accumulates every confirmed injection point across invocations; we parse it
         # once at the very end so a later pass that times out can never discard an earlier pass's hits.
-        base = ["--batch", "--threads", "4", "--timeout", "15", "--retries", "1",
+        # --flush-session: never reuse a cached verdict from a previous run's session files, so each
+        # scan genuinely re-tests the parameters instead of replaying an old "not injectable" result.
+        base = ["--batch", "--threads", "4", "--timeout", "15", "--retries", "1", "--flush-session",
                 "--output-dir", str(outdir), "--results-file", str(results), "--disable-coloring"]
         for k, v in ctx.request.auth_headers.items():
             base += ["--headers", f"{k}: {v}"]

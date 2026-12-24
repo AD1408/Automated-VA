@@ -188,6 +188,8 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
         progress.stage("ingest")
         kind = req.kind or detect_kind(req.target)
         progress.set_stages(stages_for(kind))  # repo/zip get the remediate + package steps
+        from .version import build_tag
+        progress.log(f"vulnscan build {build_tag()}")  # make the running code obvious in the log + report
         ctx = ScanContext(scan_id=scan_id, request=req, kind=kind, workdir=workdir, settings=settings, log=progress.log)
         if kind == TargetKind.repo:
             progress.log(f"cloning {req.target}")
@@ -330,7 +332,8 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
         tag_findings_with_frameworks(findings)
         findings = prioritise(findings)
         meta = {"scan_id": scan_id, "target": req.label or req.target, "kind": kind.value, "profile": ctx.profile,
-                "base_url": ctx.base_url, "started_at": datetime.fromtimestamp(progress.data["started_at"], timezone.utc).isoformat(),
+                "base_url": ctx.base_url, "build": build_tag(),
+                "started_at": datetime.fromtimestamp(progress.data["started_at"], timezone.utc).isoformat(),
                 "finished_at": datetime.now(timezone.utc).isoformat(),
                 # remember where the ingested source lives so post-scan remediation can patch it
                 "source_dir": str(ctx.source_dir) if ctx.source_dir else None}

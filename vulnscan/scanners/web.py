@@ -534,16 +534,20 @@ class SqlmapScanner(Scanner):
                 "--output-dir", str(outdir), "--results-file", str(results), "--disable-coloring"]
         for k, v in ctx.request.auth_headers.items():
             base += ["--headers", f"{k}: {v}"]
-        # Targeted runs pin a single known-injectable parameter, so we can afford the full technique set
-        # (time-based included) at high level/risk. No --smart: its heuristic pre-filter was skipping
-        # genuinely injectable params, which is why earlier runs found nothing on a known-vulnerable target.
-        targeted = [*base, "--level", "5", "--risk", "3", "--technique", "BEUST"]
-        # The broad crawl only probes unanticipated params, so keep it cheaper and drop time-based (T).
-        broad = [*base, "--level", "3", "--risk", "2", "--technique", "BEUS"]
-        # Give the crawl at most half the tool budget so it can never starve the targeted passes, which
-        # run first; each pass is independent so one timing out does not abort the scanner.
+        # Targeted runs pin a single known-injectable parameter. Keep the technique set to the ones that
+        # actually apply (Boolean/Error/Union) and drop stacked (S) and time-based (T): T in particular
+        # makes a level-5 run sleep for minutes on a parameter whose injection is error/union-based, which
+        # earlier bloated the run. Match the proven-by-hand command (`--level 3`) so detection is quick.
+        # No --smart: its heuristic pre-filter was skipping genuinely injectable params. -v 2 so the saved
+        # transcript shows the payloads sqlmap sends.
+        targeted = [*base, "--level", "3", "--risk", "2", "--technique", "BEU", "-v", "2"]
+        # The broad crawl only probes unanticipated params, so keep it cheaper.
+        broad = [*base, "--level", "3", "--risk", "2", "--technique", "BEU"]
+        # Each pass is independent (one timing out never aborts the scanner), and the targeted passes are
+        # the important ones, so give them a generous budget and only bound the broad crawl.
         t_full = ctx.settings.tool_timeout
-        t_each = max(120, t_full // 3)
+        t_target = max(300, t_full // 2)
+        t_broad = max(120, t_full // 4)
 
         # 1) Targeted runs at the exact parameters other probes point to: a known GET search param and
         #    the JSON login body. Pinning -p focuses sqlmap on the injectable field instead of crawling.
@@ -558,15 +562,19 @@ class SqlmapScanner(Scanner):
         if dbms:
             ctx.log(f"sqlmap: backend looks like {dbms} (from a SQL error signature) — pinning --dbms {dbms}")
         if search_ep:
-            ctx.command(f"sqlmap -u {search_ep} -p q --level 5 --risk 3 --technique BEUST"
+            ctx.command(f"sqlmap -u {search_ep} -p q --level 3 --risk 2 --technique BEU"
                         + (f" --dbms {dbms}" if dbms else ""))
-            self._safe_run(ctx, [exe, "-u", search_ep, "-p", "q", *targeted, *dbms_args], t_each)
+            self._safe_run(ctx, [exe, "-u", search_ep, "-p", "q", *targeted, *dbms_args], t_target, "search")
+        else:
+            ctx.log("sqlmap: no reachable product-search endpoint found; skipping the -p q targeted run")
         if login_ep:
-            ctx.command(f"sqlmap -u {login_ep} --data '{{\"email\":...,\"password\":...}}' -p email --level 5 --risk 3"
+            ctx.command(f"sqlmap -u {login_ep} --data '{{\"email\":...,\"password\":...}}' -p email --level 3 --risk 2"
                         + (f" --dbms {dbms}" if dbms else ""))
             self._safe_run(ctx, [exe, "-u", login_ep, "--data", '{"email":"a@a.test","password":"x"}',
                                  "--headers", "Content-Type: application/json", "-p", "email",
-                                 *targeted, *dbms_args], t_each)
+                                 *targeted, *dbms_args], t_target, "login")
+        else:
+            ctx.log("sqlmap: no reachable login endpoint found; skipping the -p email targeted run")
 
         # 2) Broad pass over everything the crawl discovered, for parameters we didn't anticipate.
         candidates = [u for u in pick_injection_candidates(ctx.crawled_urls, 40 if ctx.profile == "full" else 20)
@@ -574,9 +582,9 @@ class SqlmapScanner(Scanner):
         if candidates:
             listfile = ctx.artifact("sqlmap-targets.txt")
             listfile.write_text("\n".join(candidates))
-            self._safe_run(ctx, [exe, "-m", str(listfile), *broad], t_each)
+            self._safe_run(ctx, [exe, "-m", str(listfile), *broad], t_broad, "crawl")
         elif not (search_ep or login_ep):
-            self._safe_run(ctx, [exe, "-u", ctx.base_url, "--crawl", "2", "--forms", *broad], t_each)
+            self._safe_run(ctx, [exe, "-u", ctx.base_url, "--crawl", "2", "--forms", *broad], t_broad, "crawl")
         return parse_sqlmap_csv(results.read_text()) if results.exists() else []
 
     @staticmethod
@@ -607,15 +615,33 @@ class SqlmapScanner(Scanner):
         return None
 
     @staticmethod
-    def _safe_run(ctx, cmd, timeout):
+    def _safe_run(ctx, cmd, timeout, label=""):
         """Run one sqlmap pass; a timeout or crash in this pass is logged but must not abort the others,
-        so confirmed injections already written to the shared results CSV are never lost."""
+        so confirmed injections already written to the shared results CSV are never lost. sqlmap's own
+        transcript is saved to an artifact so we can see whether it actually sent payloads and how it
+        fingerprinted the target when a run comes back empty."""
         try:
-            run(cmd, timeout, ok_codes=None)
+            proc = run(cmd, timeout, ok_codes=None)
+            out = (proc.stdout or "") + "\n" + (proc.stderr or "")
         except ToolCancelled:
             raise
         except Exception as exc:  # noqa: BLE001 - one pass failing should not sink the scanner
-            ctx.log(f"sqlmap pass did not complete: {exc}")
+            ctx.log(f"sqlmap {label or 'run'}: did not complete ({exc})")
+            return
+        logname = f"sqlmap-{label or 'run'}.log"
+        try:
+            ctx.artifact(logname).write_text(out[-80000:])  # tail, so a chatty -v run can't bloat artifacts
+        except OSError:
+            pass
+        low = out.lower()
+        if "is vulnerable" in low or "sqlmap identified the following injection point" in low:
+            ctx.log(f"sqlmap {label}: injection point reported (see {logname})")
+        elif "do not appear to be injectable" in low or "does not appear to be injectable" in low:
+            ctx.log(f"sqlmap {label}: sqlmap tested the parameter(s) but flagged none injectable (see {logname})")
+        elif "all tested parameters" in low or "might not be injectable" in low:
+            ctx.log(f"sqlmap {label}: no injection confirmed (see {logname})")
+        else:
+            ctx.log(f"sqlmap {label}: finished, no injection in results (see {logname})")
 
     @staticmethod
     def _first_reachable(ctx, paths: list[str]) -> str | None:

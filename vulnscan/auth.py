@@ -31,13 +31,16 @@ def _hidden_fields(html: str) -> dict[str, str]:
     return out
 
 
-def establish_session(auth: WebAuth, log=print) -> tuple[dict[str, str], bool]:
-    """Log in and return (headers_to_add, logged_in_ok). headers_to_add is {"Cookie": "..."} to merge
-    into the scan's auth_headers; it is {} when login could not be performed at all."""
+def establish_session(auth: WebAuth, log=print) -> tuple[dict[str, str], bool, str]:
+    """Log in and return (headers_to_add, logged_in_ok, reason). headers_to_add is {"Cookie": "..."} to
+    merge into the scan's auth_headers; it is {} when login could not be performed at all. reason is a
+    human-readable explanation of a failure (empty on success), so the report can say exactly what
+    happened rather than only "provide login details"."""
     try:
         with httpx.Client(follow_redirects=True, timeout=20, verify=False) as c:  # nosec B501 - scanning a target under test
-            r = c.get(auth.login_url)
-            data = _hidden_fields(r.text)
+            r = c.get(auth.login_url)  # fetch fresh so any per-session CSRF token (e.g. DVWA user_token) is current
+            hidden = _hidden_fields(r.text)
+            data = dict(hidden)
             if auth.username_field:
                 data[auth.username_field] = auth.username
             if auth.password_field:
@@ -55,12 +58,25 @@ def establish_session(auth: WebAuth, log=print) -> tuple[dict[str, str], bool]:
             jar = {k: v for k, v in c.cookies.items()}
             jar.update(auth.extra_cookies)
             if not jar:
-                log("login: no session cookie was set — check the login URL and credentials")
-                return {}, False
+                reason = "the server set no session cookie (wrong login URL, or the form was rejected)"
+                log("login: " + reason)
+                return {}, False, reason
             cookie = "; ".join(f"{k}={v}" for k, v in jar.items())
-            log(f"login: {'succeeded' if ok else 'completed, but the success check did not match (continuing)'}; "
-                f"captured {len(jar)} cookie(s)")
-            return {"Cookie": cookie}, ok
+            if ok:
+                log(f"login: succeeded; captured {len(jar)} cookie(s)")
+                return {"Cookie": cookie}, True, ""
+            # We have cookies but the success check failed — say precisely why.
+            if auth.success_contains:
+                reason = (f"login attempted but the success indicator {auth.success_contains!r} was not found "
+                          f"in the response (likely wrong credentials"
+                          + (", or a required CSRF token was missing" if hidden else "") + ")")
+            else:
+                reason = (f"login attempted but the response still looks like the login page "
+                          f"(contains {auth.login_marker!r}); likely wrong credentials"
+                          + (" or a stale CSRF token" if hidden else ""))
+            log("login: " + reason)
+            return {"Cookie": cookie}, False, reason
     except httpx.HTTPError as e:
-        log(f"login: failed ({e.__class__.__name__}: {e})")
-        return {}, False
+        reason = f"login request failed ({e.__class__.__name__}: {e})"
+        log("login: " + reason)
+        return {}, False, reason

@@ -109,6 +109,8 @@ class Finding(BaseModel):
     # report but excluded from the headline severity counts and executive summary until a tool confirms it.
     unconfirmed: bool = False
     verified_by_tool: bool = False  # the tool actively confirmed this (matcher hit, successful exploit)
+    # for a collapsed version-CVE rollup: CVE -> CVSS, so enrichment can re-rank by KEV/EPSS/CVSS
+    cve_cvss: dict[str, float] = Field(default_factory=dict)
     guidance: str = ""  # RAG-retrieved remediation guidance
     # --- accuracy model -------------------------------------------------
     confidence_score: int = 50  # 0-100, computed from multiple signals

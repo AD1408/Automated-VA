@@ -72,12 +72,13 @@ def parse_nmap_xml(xml_text: str, http_ports: set[int] | None = None) -> tuple[l
                 cves.sort(key=lambda x: -x[1])
                 top = cves[0][1]
                 ids = [c for c, _ in cves]
+                cve_cvss = {c: s for c, s in cves}
                 shown = ", ".join(f"{c} (CVSS {s})" for c, s in cves[:15])
                 findings.append(Finding(
                     title=f"Outdated {product or sname} on port {pnum}: {len(cves)} known CVEs (version-based, unconfirmed)",
                     severity=Severity.parse(top), confidence=Confidence.low, tool="nmap",
                     rule_id=f"outdated-service-{sname}-{pnum}", category="network", cve=ids[:60], cvss=top,
-                    unconfirmed=True,
+                    unconfirmed=True, cve_cvss=cve_cvss,
                     description=(f"nmap matched {len(cves)} CVE(s) against the detected version '{product}' by its "
                                  "banner alone. Banner matches are UNCONFIRMED: the distribution may have "
                                  "back-ported security fixes without changing the version string, and many of "
@@ -211,10 +212,24 @@ class OpenVASScanner(Scanner):
                     break
                 ctx.log(f"openvas: {status} {progress}%")
                 time.sleep(30)
-            report = gmp.get_report(report_id, filter_string="apply_overrides=0 min_qod=70 rows=-1 first=1",
+            # min_qod=30 (not 70): version/banner-based detections — exactly what flags an outdated
+            # Apache/service — run at QoD ~30 ("remote_banner_unreliable"); a 70 floor silently drops
+            # every one of them, which is why an obviously old server came back with 0 findings.
+            report = gmp.get_report(report_id, filter_string="apply_overrides=0 min_qod=30 rows=-1 first=1",
                                     details=True, ignore_pagination=True)
             results = report.xpath("report/report/results/result")
             ctx.artifact("openvas-report-id.txt").write_text(report_id)
             if status != "Done":
                 ctx.log(f"openvas: task ended with status {status!r}; using partial results")
+            # Diagnostics so a silent 0 is never a mystery: distinguish "host unreachable / feed unsynced"
+            # from "genuinely clean". GVM reports how many hosts responded in the report.
+            hosts_alive = (report.xpath("report/report/hosts/count/text()")
+                           or report.xpath("report/report/host/text()") or ["?"])[0]
+            ctx.log(f"openvas: {len(results)} result(s) at QoD>=30; hosts responding: {hosts_alive}")
+            if not results and str(hosts_alive) in ("0", "?"):
+                ctx.log("openvas: 0 findings AND no live host detected — the Greenbone scanner probably "
+                        f"cannot reach {ctx.host!r} (it runs in a separate container network and may not "
+                        "resolve a docker service name), or its vulnerability feed is not synced. "
+                        "Check Administration > Feed Status in the Greenbone UI, and that the target is "
+                        "reachable from the Greenbone container.")
             return parse_openvas_results(results)

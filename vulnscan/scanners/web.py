@@ -381,7 +381,21 @@ def parse_zap_alerts(alerts: list[dict]) -> list[Finding]:
         urls = sorted({u for u in (x.get("url", "").split("#")[0] for x in items if x.get("url"))
                        if not _is_noise_url(u)})
         cwe = a.get("cweid")
-        evidence = a.get("evidence", "") or a.get("attack", "")
+        # Pass ZAP's full attack detail to triage (the payload it sent, what matched, the parameter and
+        # any extra note) — not just one field — so a SQLi/traversal verdict rests on the actual data
+        # instead of "no evidence of query execution".
+        detail = []
+        if param:
+            detail.append(f"parameter: {param}")
+        if a.get("attack"):
+            detail.append(f"attack payload: {a['attack']}")
+        if a.get("evidence"):
+            detail.append(f"matched in response: {a['evidence']}")
+        if a.get("otherinfo"):
+            detail.append(f"detail: {str(a['otherinfo'])[:300]}")
+        if urls:
+            detail.append(f"at: {urls[0]}")
+        evidence = "; ".join(detail)
         if len(urls) > 1:
             evidence = (evidence + "\n\n" if evidence else "") + f"Affected URLs ({len(urls)}):\n" + "\n".join(urls[:15]) \
                 + ("\n..." if len(urls) > 15 else "")

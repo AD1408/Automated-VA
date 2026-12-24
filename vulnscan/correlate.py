@@ -100,13 +100,29 @@ _CANON_TYPES: list[tuple] = [
     (re.compile(r"\bswagger\b|api.?docs|openapi", re.I), "api-docs"),
     (re.compile(r"prometheus|/metrics\b|metrics endpoint", re.I), "metrics-endpoint"),
     (re.compile(r"server.?status", re.I), "server-status"),
+    # directory listing / browsing / indexing — ZAP ("Directory Browsing"), nikto ("Directory indexing
+    # found"), nuclei ("directory-listing") all name it differently. Per-PATH, so /config/ and /docs/
+    # stay separate but the three tools' reports of the SAME directory collapse into one.
+    (re.compile(r"directory (listing|browsing|indexing)|\bindex of\b|directory-listing|autoindex", re.I), "directory-listing"),
+    # version / software disclosure via banners or headers (Server:, X-Powered-By, ZAP's "Server Leaks
+    # Version Information", nikto's version notes). "version-based" (the CVE rollup) is excluded below.
+    (re.compile(r"version (disclosure|information)|leaks?\s+(its\s+|the\s+)?version|software version|x.powered.by|server\s+banner", re.I), "version-disclosure"),
 ]
+# Pure hygiene / exposure classes where different tools legitimately tag different CWEs for the SAME
+# issue (a missing-SameSite cookie is CWE-614 to one tool and CWE-1275 to another). Within these
+# classes we collapse by (type, location) WITHOUT requiring CWE overlap, so cross-tool duplicates fold.
+# NOTE: only classes where tools describe the SAME issue but tag different CWEs. Location-based
+# exposures (api-docs, ftp-directory, metrics, server-status) are deliberately NOT here: a distinct
+# issue (e.g. an outdated component) can co-locate with the exposure and must stay a separate finding.
+_HYGIENE_TYPES = {"missing-csp", "cross-domain-js", "cors-misconfig", "clickjacking", "missing-hsts",
+                  "missing-content-type-options", "referrer-policy", "cookie-flags", "cache-control",
+                  "directory-listing", "version-disclosure"}
 # Host-level issues: collapse per host, not per URL. Response headers / cookies are reported once
 # per page crawled; a browsable /ftp directory is one exposure however many files are listed in it;
 # the null-byte bypass is one issue however many backup files it leaks.
 _SITEWIDE = {"missing-csp", "cross-domain-js", "cors-misconfig", "clickjacking", "missing-hsts",
              "missing-content-type-options", "referrer-policy", "cookie-flags", "cache-control",
-             "ftp-directory", "null-byte-bypass"}
+             "ftp-directory", "null-byte-bypass", "version-disclosure"}
 
 
 def _canonical_type(f: Finding) -> str:
@@ -205,13 +221,15 @@ def merge(findings: list[Finding]) -> list[Finding]:
         ct = _canonical_type(f)
         lk = _location_key(f, sitewide=ct in _SITEWIDE) if ct else ""
         # Never canonical-collapse a finding already flagged as a false positive (e.g. a tool-self
-        # "ZAP is out of date" alert that happens to sit on /api-docs) into a real target finding.
-        if ct and lk and f.status != "likely_false_positive":
+        # "ZAP is out of date" alert that happens to sit on /api-docs) into a real target finding, and
+        # never collapse an unconfirmed version-CVE rollup into anything.
+        if ct and lk and f.status != "likely_false_positive" and not f.unconfirmed:
             key = (ct, lk)
             existing = kept.get(key)
             # Two findings that merely share a URL but describe different weaknesses (disjoint CWEs)
-            # are different issues and must stay separate, even inside the same canonical class.
-            if existing is not None and _cwe_compatible(existing, f):
+            # are different issues and must stay separate — EXCEPT within the hygiene/exposure classes,
+            # where tools legitimately disagree on the CWE for the very same issue.
+            if existing is not None and (ct in _HYGIENE_TYPES or _cwe_compatible(existing, f)):
                 _fold(existing, f)
                 continue
             if existing is None:
@@ -266,11 +284,37 @@ def enrich(findings: list[Finding], settings: Settings, log=print) -> None:
     for f in findings:
         if any(c in kev for c in f.cve):
             f.kev = True
-            if f.severity.rank < Severity.high.rank:
+            # an unconfirmed, version-based rollup must NOT be promoted to HIGH just because one of its
+            # many CVEs is on KEV — it is still unconfirmed and stays out of the counts.
+            if f.severity.rank < Severity.high.rank and not f.unconfirmed:
                 f.severity = Severity.high
         scores = [epss[c] for c in f.cve if c in epss]
         if scores:
-            f.epss = max(scores)
+            # EPSS is a probability in [0,1); never let it read as a certainty (1.0 -> "100%")
+            f.epss = min(max(scores), 0.999)
+        # The version-CVE rollup: rank its CVEs by real-world risk (CISA KEV first, then EPSS, then
+        # CVSS) rather than CVSS alone, rebuild the shown "top CVEs", and make the references list
+        # match exactly those CVEs — so fresh high-CVSS CVEs don't bury known-exploited ones, and the
+        # references never cite CVEs absent from the top list.
+        if f.unconfirmed and f.cve_cvss:
+            ranked = sorted(f.cve_cvss, key=lambda c: (c in kev, epss.get(c, 0.0), f.cve_cvss.get(c, 0.0)),
+                            reverse=True)
+            topn = ranked[:15]
+
+            def _lbl(c: str) -> str:
+                bits = [c]
+                if c in kev:
+                    bits.append("KEV")
+                if c in epss:
+                    bits.append(f"EPSS {min(epss[c], 0.999) * 100:.1f}%")
+                bits.append(f"CVSS {f.cve_cvss.get(c, 0)}")
+                return f"{bits[0]} ({', '.join(bits[1:])})"
+            f.evidence = ("Top CVEs (CISA KEV first, then EPSS, then CVSS): "
+                          + "; ".join(_lbl(c) for c in topn)
+                          + (f" … and {len(ranked) - len(topn)} more" if len(ranked) > len(topn) else ""))
+            f.cve = ranked[:60]
+            f.references = [f"https://nvd.nist.gov/vuln/detail/{c}" for c in topn]
+            continue  # skip the per-CVE reference expansion below (it would cite every CVE)
         # authoritative CVE references (cve.org + NVD) for every CVE on the finding
         for c in f.cve:
             for url in (f"https://www.cve.org/CVERecord?id={c}", f"https://nvd.nist.gov/vuln/detail/{c}"):
@@ -512,6 +556,13 @@ def heuristic_triage(findings: list[Finding], log=print) -> int:
             f.triage_note = f.triage_note or "Describes the scanner's own tooling, not the scanned target."
             flagged += 1
             continue
+        # A tool-verified default login / auth bypass means the scanner actually authenticated — that is
+        # full account access, HIGH at minimum. Floor it so a low-severity template can't understate it.
+        rid = (f.rule_id or "").lower()
+        if _verified_by_tool(f) and _re.search(r"default.?login|default.?credential|auth.?bypass", rid + " " + f.title.lower()):
+            if f.severity.rank < Severity.high.rank:
+                f.severity = Severity.high
+            f.triage_outcome = f.triage_outcome or "confirmed"
         # clickjacking / X-Frame-Options on non-page endpoints (websocket/polling, API, JSON) is a
         # false positive — those responses are never rendered in a frame
         url_l = (f.location.url or "").lower()
@@ -730,6 +781,13 @@ def llm_triage(findings: list[Finding], settings: Settings, source_dir: Path | N
                     f.status = "likely_false_positive"
                     f.triage_outcome = "false_positive"
             elif outcome == "downgraded":
+                if _verified_by_tool(f):
+                    # the tool actively confirmed this (e.g. nuclei logged in with default creds) — the
+                    # severity it reported stands; the model may not lower it either, only drop never.
+                    f.triage_outcome = "confirmed"
+                    f.triage_note = (f.triage_note + " (severity kept: confirmed by the tool itself)").strip()
+                    log(f"triage: kept severity of tool-verified finding — {f.title[:60]}")
+                    continue
                 sev_str = str(v.get("severity", "")).strip().lower()
                 new_sev = Severity.parse(sev_str) if sev_str in {s.value for s in Severity} else None
                 if new_sev and new_sev.rank < f.severity.rank:  # only ever lower, never raise, on a note

@@ -249,6 +249,77 @@ def test_outdated_js_detection():
     assert detect_outdated_js('<script src="/jquery-3.7.1.min.js">', L(url="x"), "http_checks") == []
 
 
+def test_merge_dedups_directory_listing_across_tools_same_path():
+    url = "http://dvwa/config/"
+    fs = [
+        Finding(title="Directory listing", tool="nuclei", severity=Severity.medium, rule_id="dir-listing",
+                cwe=["CWE-548"], location=Location(url=url)),
+        Finding(title="Directory Browsing", tool="zap", severity=Severity.low, rule_id="zap-0",
+                cwe=[], location=Location(url=url)),
+        Finding(title="Directory indexing found", tool="nikto", severity=Severity.low, rule_id="nikto-x",
+                location=Location(url=url)),
+    ]
+    out = merge(fs)
+    dir_findings = [f for f in out if "directory" in f.title.lower() or "indexing" in f.title.lower()]
+    assert len(dir_findings) == 1  # three tools, one issue at one path
+    assert set(dir_findings[0].sources) == {"nuclei", "zap", "nikto"}
+
+
+def test_merge_keeps_different_directories_separate():
+    fs = [
+        Finding(title="Directory listing", tool="nuclei", severity=Severity.medium, rule_id="d",
+                location=Location(url="http://dvwa/config/")),
+        Finding(title="Directory Browsing", tool="zap", severity=Severity.low, rule_id="zap-0",
+                location=Location(url="http://dvwa/docs/")),
+    ]
+    assert len(merge(fs)) == 2  # /config/ and /docs/ are different exposures
+
+
+def test_merge_dedups_samesite_cookie_despite_different_cwe():
+    fs = [
+        Finding(title="Cookie without SameSite Attribute", tool="zap", severity=Severity.low, rule_id="zap-10054",
+                cwe=["CWE-1275"], location=Location(url="http://dvwa/", param="PHPSESSID")),
+        Finding(title="Cookie No SameSite flag", tool="nikto", severity=Severity.low, rule_id="nikto-c",
+                cwe=["CWE-614"], location=Location(url="http://dvwa/login.php", param="security")),
+    ]
+    cookie = [f for f in merge(fs) if "samesite" in f.title.lower()]
+    assert len(cookie) == 1  # same hygiene issue, different CWE tags -> still one finding
+
+
+def test_verified_default_login_floored_to_high():
+    from vulnscan.correlate import heuristic_triage
+    f = Finding(title="DVWA Default Login", tool="nuclei", severity=Severity.low, rule_id="dvwa-default-login",
+                verified_by_tool=True, location=Location(url="http://dvwa/login.php"))
+    heuristic_triage([f], log=lambda *a: None)
+    assert f.severity == Severity.high and f.status == "open"
+
+
+def test_unconfirmed_rollup_not_promoted_by_kev(monkeypatch):
+    import vulnscan.correlate as C
+    f = Finding(title="Outdated Apache: 3 CVEs", tool="nmap", severity=Severity.low, unconfirmed=True,
+                cve=["CVE-2017-1", "CVE-2017-2"], cve_cvss={"CVE-2017-1": 9.8, "CVE-2017-2": 5.0},
+                location=Location(host="h", port=80))
+    s = Settings()
+    monkeypatch.setattr(C, "_kev_set", lambda _s: {"CVE-2017-1"})
+    monkeypatch.setattr(s, "enrich_online", True, raising=False)
+    C.enrich([f], s, log=lambda *a: None)
+    assert f.kev is True
+    assert f.severity == Severity.low           # stays low: unconfirmed, not promoted to HIGH by KEV
+    # refs are exactly the ranked top CVEs (no extras), KEV-first
+    assert f.references == ["https://nvd.nist.gov/vuln/detail/CVE-2017-1",
+                            "https://nvd.nist.gov/vuln/detail/CVE-2017-2"]
+    assert f.cve[0] == "CVE-2017-1" and "KEV" in f.evidence  # KEV CVE ranked first
+
+
+def test_login_reason_reported_on_failure():
+    from vulnscan.auth import establish_session
+    from vulnscan.models import WebAuth
+    # unreachable host -> we get a non-empty reason, not a silent failure
+    hdrs, ok, reason = establish_session(WebAuth(login_url="http://127.0.0.1:1/login", username="x", password="y"),
+                                         log=lambda *a: None)
+    assert ok is False and reason and "failed" in reason.lower()
+
+
 def test_nmap_collapses_version_cves_into_one_unconfirmed():
     from vulnscan.scanners.network import parse_nmap_xml
     out = ("CVE-2021-1234\t9.8\nCVE-2021-5678\t7.5\nCVE-2021-9012\t5.0")

@@ -218,23 +218,31 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
             progress.log(f"reachable (HTTP {ctx.recon.get('status')}), server: {ctx.recon.get('server') or '-'}, "
                          f"title: {ctx.recon.get('title') or '-'}")
             # Automated login so scanners test the app behind its login page, not just the login form.
+            auth_reason = ""
             if req.auth:
                 from .auth import establish_session
-                hdrs, ok = establish_session(req.auth, progress.log)
+                hdrs, ok, auth_reason = establish_session(req.auth, progress.log)
                 if hdrs:
                     req.auth_headers = {**req.auth_headers, **hdrs}
                     ctx.recon.update(fingerprint_url(ctx.base_url, req.auth_headers))  # refresh final_url with the session
                 ctx.recon["authenticated"] = bool(hdrs and ok)
+                ctx.recon["auth_status"] = "succeeded" if (hdrs and ok) else "failed"
+            else:
+                ctx.recon["auth_status"] = "not_configured"
             # Coverage check: if the scan still lands on a login page, warn loudly — results then cover
-            # only the login page, not the application behind it, and the report must say so up front.
+            # only the login page, not the application behind it, and the report must say so up front,
+            # stating WHICH case happened: no credentials given, or a login that was attempted and failed.
             final_url = ctx.recon.get("final_url") or ctx.base_url
             marker = ((req.auth.login_marker if req.auth else "") or "login").lower()
             if marker in urlparse(final_url).path.lower() and not ctx.recon.get("authenticated"):
-                warn = ("Scan could not get past authentication: the target redirects to a login page "
-                        f"({final_url}). Results cover the login page only, not the application behind it."
-                        + ("" if req.auth else " Provide login details so the scan can reach authenticated pages."))
-                ctx.recon["coverage_warning"] = warn
-                progress.log("WARNING: " + warn)
+                head = (f"Scan could not get past authentication: the target redirects to a login page "
+                        f"({final_url}). Results cover the login page only, not the application behind it.")
+                if not req.auth:
+                    tail = " No login details were provided — supply credentials so the scan can reach authenticated pages."
+                else:
+                    tail = f" Login was attempted with the supplied credentials but failed: {auth_reason}."
+                ctx.recon["coverage_warning"] = head + tail
+                progress.log("WARNING: " + ctx.recon["coverage_warning"])
         with progress.lock:
             progress.data["recon"] = ctx.recon
         # ---------------------------------------------------------------- plan

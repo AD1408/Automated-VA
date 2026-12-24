@@ -120,7 +120,7 @@
     {% for f in open_findings[:60] %}
     <tr>
       <td>{{ loop.index }}</td>
-      <td><span class="sev" style="background: {{ sev_colors[f.severity] }}">{{ f.severity }}</span>{% if f.kev %}<br><span class="pill cve">CISA KEV</span>{% endif %}</td>
+      <td><span class="sev" style="background: {{ '#6b7280' if f.unconfirmed else sev_colors[f.severity] }}">{{ f.severity }}</span>{% if f.unconfirmed %}<br><span class="pill" style="background:#6b7280;color:#fff">UNCONFIRMED</span>{% endif %}{% if f.kev %}<br><span class="pill cve">CISA KEV</span>{% endif %}</td>
       <td><a href="#f-{{ f.id }}">{{ f.title }}</a></td>
       <td class="loc" style="font-family:monospace;font-size:11px;word-break:break-all">{{ f.location.file or f.location.url or f.location.host or f.location.component or f.location.resource or "-" }}{% if f.location.line %}:{{ f.location.line }}{% endif %}</td>
       <td>{% for o in f.owasp %}<span class="pill">{{ o.split(":")[0] }}</span>{% endfor %}{% for o in f.owasp_llm %}<span class="pill llm">{{ o.split(":")[0] }}</span>{% endfor %}</td>
@@ -134,13 +134,13 @@
   <h2>5. Finding details</h2>
   {% for f in open_findings %}
   <div class="finding" id="f-{{ f.id }}">
-    <h3><span class="sev" style="background: {{ sev_colors[f.severity] }}">{{ f.severity }}</span> {{ f.title }}</h3>
+    <h3><span class="sev" style="background: {{ '#6b7280' if f.unconfirmed else sev_colors[f.severity] }}">{{ f.severity }}</span>{% if f.unconfirmed %} <span class="pill" style="background:#6b7280;color:#fff">UNCONFIRMED · version-based</span>{% endif %} {{ f.title }}</h3>
     <div class="loc">{{ f.location.file or f.location.url or f.location.host or f.location.component or f.location.resource or "" }}{% if f.location.line %}:{{ f.location.line }}{% endif %}{% if f.location.param %} · param <b>{{ f.location.param }}</b>{% endif %}{% if f.location.port %} · port {{ f.location.port }}{% endif %}{% if f.location.version %} · {{ f.location.version }}{% endif %}</div>
     <div style="margin-top:6px">
       {% for o in f.owasp %}<span class="pill">{{ o }}</span>{% endfor %}{% for o in f.owasp_llm %}<span class="pill llm">{{ o }}</span>{% endfor %}
       {% for w in f.cwe %}<span class="pill tool">{{ w }}</span>{% endfor %}{% for v in f.cve[:6] %}<span class="pill cve">{{ v }}</span>{% endfor %}
       <span class="pill tool">confidence: {{ f.confidence }}</span>{% for s in f.sources %}<span class="pill tool">{{ s }}</span>{% endfor %}
-      {% if f.cvss %}<span class="pill cve">CVSS {{ f.cvss }}</span>{% endif %}{% if f.epss %}<span class="pill cve">EPSS {{ "%.1f" | format(f.epss * 100) }}%</span>{% endif %}
+      {% if f.cvss %}<span class="pill cve">CVSS {{ f.cvss }}</span>{% endif %}{% if f.epss %}<span class="pill cve" title="EPSS exploit-probability (next 30 days), not the percentile">EPSS {{ "%.1f" | format(([f.epss, 0.999] | min) * 100) }}% prob</span>{% endif %}
     </div>
     {% if f.description %}<div class="k">Description</div><div>{{ f.description[:2500] }}</div>{% endif %}
     {% if f.evidence %}<div class="k">Evidence</div><pre>{{ f.evidence }}</pre>{% endif %}

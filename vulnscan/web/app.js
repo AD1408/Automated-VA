@@ -388,7 +388,7 @@ async function launch() {
       const target = ($("#target").value || "").trim();
       if (!target) throw new Error("Enter a target first");
       const body = { target, profile: state.profile, skip_tools: skip, auth_headers: auth, cloud_provider: $("#cloud").value || null };
-      if (webAuth) body.auth = webAuth;
+      if (webAuth) { body.auth = webAuth; toast(`Authenticated scan: logging in at ${webAuth.login_url}`); }
       if (state.tab === "llm") {
         let tpl; try { tpl = JSON.parse($("#bodyTpl").value); } catch { throw new Error("Body template must be valid JSON"); }
         body.llm_endpoint = { url: target, body_template: tpl, response_path: $("#respPath").value.trim() || "reply" };

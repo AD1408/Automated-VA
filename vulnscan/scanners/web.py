@@ -242,6 +242,12 @@ def parse_nuclei(lines: list[str]) -> list[Finding]:
             evidence += "\n\n--- request ---\n" + str(r["request"])[:700]
         if r.get("response"):
             evidence += "\n\n--- response ---\n" + str(r["response"])[:900]
+        elif r.get("request"):
+            # some templates match on headers/status only and don't capture a body — say so and show the
+            # status line if nuclei reported one, instead of leaving an empty "--- response ---" section
+            status = r.get("matched-at", "")
+            evidence += ("\n\n--- response ---\n(response body not captured by this template; match was on "
+                         f"status/headers at {status})")
         tid = (r.get("template-id", "") + " " + (info.get("name") or "")).lower()
         description = info.get("description", "") or ""
         remediation = info.get("remediation", "") or ""

@@ -113,8 +113,13 @@ curl -s -X POST http://localhost:8000/api/scans -H "Content-Type: application/js
     Use a **letters-and-digits-only** password (`$ @ !` get mangled across `.env`/compose/shell).
   * `bash scripts/openvas.sh doctor` checks the stack, the socket mount and the password end to end.
   * OpenVAS is heavy (~4–8 GB) — give Docker Desktop **≥12 GB RAM**, or other containers (ZAP) may
-    be killed mid-scan. OpenVAS runs in its own Docker network, so it can't reach VulnScan's internal
-    containers by name (e.g. `juice-shop:3000`); scan a host IP / `host.docker.internal` instead.
+    be killed mid-scan. OpenVAS runs in its own Docker network, so the Greenbone scanner can't reach
+    VulnScan's internal containers by name (e.g. `dvwa`, `juice-shop:3000`) — that is why its report
+    note reads `target reached: no` and the run is marked incomplete. Fix it by either: (a) attaching
+    the Greenbone scanner container to VulnScan's network
+    (`docker network connect automated-va_default ospd-openvas`), or (b) scanning a reachable IP /
+    `host.docker.internal` instead of the service name. Feed must also be synced (Administration →
+    Feed Status in the Greenbone UI) before any checks run.
 * **garak / Prowler**: set `INSTALL_GARAK=true` / `INSTALL_PROWLER=true` in `.env`, then `docker compose build`.
 * **Better or lighter LLM**: change `LLM_PROVIDER` / `LLM_MODEL` in `.env` (see comments there).
 * **Full CWE knowledge base**: `docker exec vulnscan-api python scripts/build_kb.py`.

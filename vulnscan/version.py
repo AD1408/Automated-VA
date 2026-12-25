@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 
 # date-feature tag; bump on every report-affecting change
-BUILD_TAG = "2026-12-28-redact-no-leak+dirlist-autocwe+conf-fix+default-login-birth+openvas-note+auth-link"
+BUILD_TAG = "2026-12-29-auth-debug-log+dirlist-sitewide+adminpage-info+openvas-fail+nuclei-resp-note"
 
 
 def build_tag() -> str:

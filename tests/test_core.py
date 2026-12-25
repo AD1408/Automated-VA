@@ -339,14 +339,20 @@ def test_admin_login_page_is_info_not_fp():
         assert f.severity == Severity.info and f.status == "open" and f.triage_outcome == "confirmed", title
 
 
-def test_merge_keeps_different_directories_separate():
+def test_directory_listings_collapse_sitewide_listing_all_paths():
+    # All directory-listing findings on a host collapse into ONE finding that lists every affected path.
     fs = [
         Finding(title="Directory listing", tool="nuclei", severity=Severity.medium, rule_id="d",
                 location=Location(url="http://dvwa/config/")),
         Finding(title="Directory Browsing", tool="zap", severity=Severity.low, rule_id="zap-0",
                 location=Location(url="http://dvwa/docs/")),
+        Finding(title="Directory indexing found", tool="nikto", severity=Severity.low, rule_id="n",
+                location=Location(url="http://dvwa/dvwa/")),
     ]
-    assert len(merge(fs)) == 2  # /config/ and /docs/ are different exposures
+    out = [f for f in merge(fs) if "CWE-548" in f.cwe]
+    assert len(out) == 1
+    ev = out[0].evidence
+    assert "/config/" in ev and "/docs/" in ev and "/dvwa/" in ev  # all paths listed in the one finding
 
 
 def test_merge_dedups_samesite_cookie_despite_different_cwe():

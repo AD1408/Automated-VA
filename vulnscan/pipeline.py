@@ -190,6 +190,13 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
         progress.set_stages(stages_for(kind))  # repo/zip get the remediate + package steps
         from .version import build_tag
         progress.log(f"vulnscan build {build_tag()}")  # make the running code obvious in the log + report
+        # Config diagnostic: state up front whether login details reached the scan job, so an
+        # AUTH STATUS: not_configured is immediately attributable to an empty form vs a lost config.
+        if req.auth:
+            progress.log(f"auth config received: login_url={req.auth.login_url}, user set={bool(req.auth.username)}, "
+                         f"extra_cookies={list(req.auth.extra_cookies)}")
+        else:
+            progress.log(f"auth config: NONE (no login details in the scan request; auth_headers set: {bool(req.auth_headers)})")
         ctx = ScanContext(scan_id=scan_id, request=req, kind=kind, workdir=workdir, settings=settings, log=progress.log)
         if kind == TargetKind.repo:
             progress.log(f"cloning {req.target}")

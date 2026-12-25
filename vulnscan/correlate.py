@@ -27,6 +27,19 @@ def _loc_label(f: Finding) -> str:
     return loc.file or loc.host or ""
 
 
+def _note_path(cur: Finding, f: Finding) -> None:
+    """Record a directory-listing path on the collapsed finding so one 'Directory listing' finding
+    lists every affected directory (/config/, /docs/, /dvwa/, …) instead of splitting per path."""
+    from urllib.parse import urlsplit as _us
+    path = _us(f.location.url).path if f.location.url else (f.location.file or "")
+    if not path:
+        return
+    line = f"• directory listing at {path}"
+    if line in (cur.evidence or ""):
+        return
+    cur.evidence = (cur.evidence.rstrip() + "\n" + line) if cur.evidence else line
+
+
 def _merge_evidence(cur: Finding, f: Finding) -> None:
     """Preserve each merged finding's proof as a sub-item so collapsing (e.g. every file under
     /ftp into one directory finding) never discards evidence like the confidential acquisitions.md."""
@@ -122,7 +135,7 @@ _HYGIENE_TYPES = {"missing-csp", "cross-domain-js", "cors-misconfig", "clickjack
 # the null-byte bypass is one issue however many backup files it leaks.
 _SITEWIDE = {"missing-csp", "cross-domain-js", "cors-misconfig", "clickjacking", "missing-hsts",
              "missing-content-type-options", "referrer-policy", "cookie-flags", "cache-control",
-             "ftp-directory", "null-byte-bypass", "version-disclosure"}
+             "ftp-directory", "null-byte-bypass", "version-disclosure", "directory-listing"}
 
 
 def _canonical_type(f: Finding) -> str:
@@ -264,9 +277,13 @@ def merge(findings: list[Finding]) -> list[Finding]:
             # where tools legitimately disagree on the CWE for the very same issue.
             if existing is not None and (ct in _HYGIENE_TYPES or _cwe_compatible(existing, f)):
                 _fold(existing, f)
+                if ct == "directory-listing":
+                    _note_path(existing, f)  # keep every affected directory path visible in the evidence
                 continue
             if existing is None:
                 kept[key] = f
+                if ct == "directory-listing":
+                    _note_path(f, f)
         merged.append(f)
     # Fold co-located private-IP / info-disclosure findings into the real exposure at that URL
     merged = _subsume_disclosures(merged)
@@ -604,11 +621,14 @@ def heuristic_triage(findings: list[Finding], log=print) -> int:
             continue
         # A discovered admin/login page is informational, not a vulnerability and not a false positive —
         # decide it deterministically so the LLM can't dismiss "Admin login page/section found" (nikto's
-        # wording, slashes and all) as "no login page". Match login+page-ish words anywhere in the title.
+        # wording, slashes and all) as "no login page". Match login+page-ish words anywhere in the title;
+        # apply regardless of the tool's own severity (nikto rates it medium, which previously skipped
+        # this rule and let the LLM mark it a false positive), but never touch an actual exploit finding.
         tl = f.title.lower()
-        if f.severity.rank <= Severity.low.rank and (
-                _re.search(r"\blogin\b.*\b(page|panel|section|portal|interface|form)\b", tl)
-                or _re.search(r"\badmin\b.*\b(login|panel|interface|console|portal|section)\b", tl)):
+        is_login_page = (_re.search(r"\blogin\b.*\b(page|panel|section|portal|interface|form)\b", tl)
+                         or _re.search(r"\badmin\b.*\b(login|panel|interface|console|portal|section)\b", tl))
+        is_exploit = _re.search(r"bypass|injection|sqli|xss|brute|csrf|traversal|default.?(login|cred)|takeover", tl)
+        if is_login_page and not is_exploit and f.severity.rank <= Severity.medium.rank:
             f.severity = Severity.info
             f.triage_outcome = "confirmed"
             f.triage_note = f.triage_note or "A login/admin page exists at this URL — informational, not a vulnerability."

@@ -228,27 +228,32 @@ class OpenVASScanner(Scanner):
                 results = any_results
             if status != "Done":
                 ctx.log(f"openvas: task ended with status {status!r}; using partial results")
-            # Diagnostics so a silent 0 is never a mystery: report how many hosts responded and how many
-            # NVTs the feed has, to tell apart "unreachable host", "feed not synced" and "genuinely clean".
+            # Diagnostics so a silent 0 is never a mystery: report whether the host responded and the
+            # feed's state, to tell apart "unreachable host", "feed not synced" and "genuinely clean".
             hosts_alive = (report.xpath("report/report/hosts/count/text()")
                            or report.xpath(".//hosts/count/text()") or ["?"])[0]
+            # Feed status via get_feeds (lightweight and reliable, unlike counting ~90k NVTs).
+            feed_state = "?"
             try:
-                nvt_total = (gmp.get_nvts(details=False).xpath("nvt_count/text()")
-                             or gmp.get_scan_config_nvts().xpath("count/text()") or ["?"])[0]
+                feeds = gmp.get_feeds()
+                nvt_feed = feeds.xpath(".//feed[type='NVT']") or feeds.xpath(".//feed[type='nvt']")
+                if nvt_feed:
+                    if nvt_feed[0].xpath(".//currently_syncing"):
+                        feed_state = "syncing (not ready)"
+                    else:
+                        feed_state = (nvt_feed[0].findtext("version") or "present")
             except Exception:  # noqa: BLE001 - diagnostics must never fail the scan
-                nvt_total = "?"
-            reached = "yes" if str(hosts_alive) not in ("0", "?") else "no"
-            ctx.notes["openvas"] = f"feed NVTs: {nvt_total}, target reached: {reached}, raw results: {len(results)}"
-            ctx.log(f"openvas: {len(results)} result(s) at QoD>=30; hosts responding: {hosts_alive}; "
-                    f"feed NVT count: {nvt_total}")
-            if not results:
-                if str(nvt_total) in ("0", "?"):
-                    ctx.log("openvas: the vulnerability feed looks empty (NVT count 0) — the Greenbone feed "
-                            "has not synced yet. Check Administration > Feed Status in the Greenbone UI; a "
-                            "first sync can take a long time and no checks run until it finishes.")
-                elif str(hosts_alive) in ("0", "?"):
-                    ctx.log(f"openvas: the feed is populated but no live host was seen — the Greenbone scanner "
-                            f"likely cannot reach {ctx.host!r}:80 (it runs in a separate container network and "
-                            "may not resolve a docker service name). Confirm the target is reachable from the "
-                            "Greenbone container (try an IP, or put both on the same network).")
+                feed_state = "?"
+            reached = str(hosts_alive) not in ("0", "?")
+            note = f"feed: {feed_state}, target reached: {'yes' if reached else 'no'}, raw results: {len(results)}"
+            ctx.notes["openvas"] = note
+            ctx.log(f"openvas: {note}")
+            # A scan that never reached the target, or ran with no feed, has NOT cleared the host — it is
+            # incomplete, not 'ok with 0 findings'. Fail it so the report's incomplete banner appears.
+            if not results and (not reached or feed_state in ("?", "syncing (not ready)") or str(feed_state).startswith("syncing")):
+                raise RuntimeError(
+                    f"OpenVAS did not assess the target ({note}). The Greenbone scanner likely cannot reach "
+                    f"{ctx.host!r} (it runs in a separate container network and may not resolve a docker "
+                    "service name), or its vulnerability feed is not synced yet. Put the Greenbone scanner "
+                    "on the target's network (or give it the target IP), and confirm Feed Status is current.")
             return parse_openvas_results(results)

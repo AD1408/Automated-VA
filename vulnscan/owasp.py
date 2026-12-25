@@ -82,7 +82,8 @@ def normalise_cwe(values) -> list[str]:
 # information may be available" check for an exposed directory.
 _DIRLIST_RX = re.compile(
     r"director(y|ies).{0,20}(listing|browsing|indexing|enumerat)|\bindex of\b|autoindex|"
-    r"directory[-\s]?listing|dir[-\s]?listing|configuration information may be available", re.I)
+    r"directory[-\s]?listing|dir[-\s]?listing|config\w*[-\s]?listing|listing[-\s]?enabled|"
+    r"listable|browsable|open director|configuration information may be available", re.I)
 
 
 def map_finding(f: Finding) -> Finding:

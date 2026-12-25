@@ -217,19 +217,36 @@ class OpenVASScanner(Scanner):
             # every one of them, which is why an obviously old server came back with 0 findings.
             report = gmp.get_report(report_id, filter_string="apply_overrides=0 min_qod=30 rows=-1 first=1",
                                     details=True, ignore_pagination=True)
-            results = report.xpath("report/report/results/result")
             ctx.artifact("openvas-report-id.txt").write_text(report_id)
+            # Read results robustly: GMP nests <report><report><results>, but the exact nesting varies by
+            # version/transform. Try the strict path, then fall back to any <result> anywhere — if the
+            # fallback finds results the strict path missed, that was a read-back bug, and we log it.
+            results = report.xpath("report/report/results/result")
+            any_results = report.xpath(".//results/result") or report.xpath(".//result")
+            if not results and any_results:
+                ctx.log(f"openvas: read-back path missed {len(any_results)} result(s); using fallback xpath")
+                results = any_results
             if status != "Done":
                 ctx.log(f"openvas: task ended with status {status!r}; using partial results")
-            # Diagnostics so a silent 0 is never a mystery: distinguish "host unreachable / feed unsynced"
-            # from "genuinely clean". GVM reports how many hosts responded in the report.
+            # Diagnostics so a silent 0 is never a mystery: report how many hosts responded and how many
+            # NVTs the feed has, to tell apart "unreachable host", "feed not synced" and "genuinely clean".
             hosts_alive = (report.xpath("report/report/hosts/count/text()")
-                           or report.xpath("report/report/host/text()") or ["?"])[0]
-            ctx.log(f"openvas: {len(results)} result(s) at QoD>=30; hosts responding: {hosts_alive}")
-            if not results and str(hosts_alive) in ("0", "?"):
-                ctx.log("openvas: 0 findings AND no live host detected — the Greenbone scanner probably "
-                        f"cannot reach {ctx.host!r} (it runs in a separate container network and may not "
-                        "resolve a docker service name), or its vulnerability feed is not synced. "
-                        "Check Administration > Feed Status in the Greenbone UI, and that the target is "
-                        "reachable from the Greenbone container.")
+                           or report.xpath(".//hosts/count/text()") or ["?"])[0]
+            try:
+                nvt_total = (gmp.get_nvts(details=False).xpath("nvt_count/text()")
+                             or gmp.get_scan_config_nvts().xpath("count/text()") or ["?"])[0]
+            except Exception:  # noqa: BLE001 - diagnostics must never fail the scan
+                nvt_total = "?"
+            ctx.log(f"openvas: {len(results)} result(s) at QoD>=30; hosts responding: {hosts_alive}; "
+                    f"feed NVT count: {nvt_total}")
+            if not results:
+                if str(nvt_total) in ("0", "?"):
+                    ctx.log("openvas: the vulnerability feed looks empty (NVT count 0) — the Greenbone feed "
+                            "has not synced yet. Check Administration > Feed Status in the Greenbone UI; a "
+                            "first sync can take a long time and no checks run until it finishes.")
+                elif str(hosts_alive) in ("0", "?"):
+                    ctx.log(f"openvas: the feed is populated but no live host was seen — the Greenbone scanner "
+                            f"likely cannot reach {ctx.host!r}:80 (it runs in a separate container network and "
+                            "may not resolve a docker service name). Confirm the target is reachable from the "
+                            "Greenbone container (try an IP, or put both on the same network).")
             return parse_openvas_results(results)

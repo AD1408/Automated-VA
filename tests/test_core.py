@@ -265,6 +265,57 @@ def test_merge_dedups_directory_listing_across_tools_same_path():
     assert set(dir_findings[0].sources) == {"nuclei", "zap", "nikto"}
 
 
+def test_directory_listing_merges_by_cwe548_across_tools():
+    # nikto's vague wording lacks "listing" but carries CWE-548 -> still folds with nuclei at same path
+    fs = [
+        Finding(title="Directory listing", tool="nuclei", severity=Severity.medium, rule_id="dir",
+                cwe=["CWE-548"], location=Location(url="http://dvwa/config/")),
+        Finding(title="Configuration information may be available", tool="nikto", severity=Severity.low,
+                rule_id="nikto-c", cwe=["CWE-548"], location=Location(url="http://dvwa/config/")),
+    ]
+    out = [f for f in merge(fs) if "CWE-548" in f.cwe]
+    assert len(out) == 1 and set(out[0].sources) == {"nuclei", "nikto"}
+
+
+def test_outdated_server_note_folds_into_cve_rollup():
+    rollup = Finding(title="Outdated Apache httpd on port 80: 120 CVEs (version-based, unconfirmed)",
+                     tool="nmap", severity=Severity.high, unconfirmed=True, rule_id="outdated-service-http-80",
+                     cve=["CVE-2021-1"], location=Location(host="dvwa", port=80))
+    nikto = Finding(title="Apache appears to be outdated", tool="nikto", severity=Severity.medium,
+                    rule_id="nikto-apache", location=Location(url="http://dvwa/"))
+    out = merge([rollup, nikto])
+    assert len(out) == 1 and out[0].unconfirmed and "nikto" in out[0].sources
+
+
+def test_jquery_outdated_not_folded_into_server_rollup():
+    rollup = Finding(title="Outdated Apache httpd on port 80: 5 CVEs (version-based, unconfirmed)",
+                     tool="nmap", severity=Severity.high, unconfirmed=True, rule_id="outdated-service-http-80",
+                     cve=["CVE-2021-1"], location=Location(host="dvwa", port=80))
+    jq = Finding(title="Outdated jQuery library", tool="http_checks", severity=Severity.medium,
+                 cwe=["CWE-1104"], location=Location(url="http://dvwa/"))
+    assert len(merge([rollup, jq])) == 2  # a JS dependency is a different issue
+
+
+def test_default_login_card_fixed_up():
+    from vulnscan.correlate import heuristic_triage
+    f = Finding(title="DVWA Default Login", tool="nuclei", severity=Severity.critical, rule_id="dvwa-default-login",
+                verified_by_tool=True, cwe=["CWE-798"], remediation="Remove the secret from git history.",
+                description="A test application for security professionals.", location=Location(url="http://dvwa/login.php"))
+    heuristic_triage([f], log=lambda *a: None)
+    assert f.severity == Severity.critical          # verified critical is preserved
+    assert f.cwe == ["CWE-1392"]                     # default credentials, not CWE-798
+    assert "git history" not in f.remediation.lower() and "default account" in f.remediation.lower()
+    assert "test application" not in f.description.lower()
+
+
+def test_admin_login_page_is_info_not_fp():
+    from vulnscan.correlate import heuristic_triage
+    f = Finding(title="Admin login page found", tool="nikto", severity=Severity.low, rule_id="nikto-admin",
+                location=Location(url="http://dvwa/login.php"))
+    heuristic_triage([f], log=lambda *a: None)
+    assert f.severity == Severity.info and f.status == "open" and f.triage_outcome == "confirmed"
+
+
 def test_merge_keeps_different_directories_separate():
     fs = [
         Finding(title="Directory listing", tool="nuclei", severity=Severity.medium, rule_id="d",

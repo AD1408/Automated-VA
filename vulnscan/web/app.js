@@ -256,6 +256,22 @@ function renderNew() {
       </div>
       <div class="field"><label>Skip tools (comma-separated)</label><input class="input plain" id="skipTools" placeholder="e.g. nikto, sqlmap"></div>
       <div class="field" id="advLlm"><label>Also red-team a chatbot endpoint (optional)</label><input class="input plain" id="advLlmUrl" placeholder="http://demo-chat:8090/chat"></div>
+      <div class="field">
+        <label>Logged-in scanning <span class="hint" style="font-weight:400">— lets ZAP, sqlmap and the HTTP checks reach pages behind the login. <a href="#" id="dvwaPreset">Fill DVWA preset</a></span></label>
+        <div class="row2">
+          <input class="input plain" id="authLoginUrl" placeholder="Login URL, e.g. http://dvwa/login.php">
+          <input class="input plain" id="authUser" placeholder="Username (e.g. admin)">
+        </div>
+        <div class="row2">
+          <input class="input plain" id="authPass" placeholder="Password (e.g. password)">
+          <input class="input plain" id="authSuccess" placeholder="Success text (e.g. Logout)">
+        </div>
+        <div class="row2">
+          <input class="input plain" id="authExtraFields" placeholder='Extra form fields JSON, e.g. {"Login":"Login"}'>
+          <input class="input plain" id="authCookies" placeholder='Extra cookies JSON, e.g. {"security":"low"}'>
+        </div>
+        <div class="hint">CSRF/hidden fields (DVWA's <code>user_token</code>) are fetched automatically each login. Leave blank for an unauthenticated scan.</div>
+      </div>
     </details>
     <div class="launch">
       <div class="scope-note">🔒 Websites and endpoints must be in <b>ALLOWED_TARGETS</b> or ownership-verified. Only scan systems you own or are authorised to test.</div>
@@ -272,6 +288,15 @@ function renderNew() {
   $$(".tabs button").forEach((b) => b.onclick = () => setTab(b.dataset.tab));
   $$(".profile").forEach((b) => b.onclick = () => setProfile(b.dataset.profile));
   $("#launch").onclick = launch;
+  const dvwa = $("#dvwaPreset");
+  if (dvwa) dvwa.onclick = (e) => {
+    e.preventDefault();
+    const set = (id, v) => { const el = $(id); if (el) el.value = v; };
+    set("#target", "http://dvwa"); setTab("url"); set("#target", "http://dvwa");
+    set("#authLoginUrl", "http://dvwa/login.php"); set("#authUser", "admin"); set("#authPass", "password");
+    set("#authSuccess", "Logout"); set("#authExtraFields", '{"Login":"Login"}'); set("#authCookies", '{"security":"low"}');
+    toast("DVWA login preset filled — set DVWA security to Low in its UI first, then Launch");
+  };
   setTab(state.tab); setProfile(state.profile); typer();
 }
 
@@ -329,6 +354,23 @@ async function launch() {
     const skip = ($("#skipTools").value || "").split(",").map((s) => s.trim()).filter(Boolean);
     const authRaw = $("#authHeader").value.trim(), auth = {};
     if (authRaw.includes(":")) { const i = authRaw.indexOf(":"); auth[authRaw.slice(0, i).trim()] = authRaw.slice(i + 1).trim(); }
+    // Logged-in scanning: build the WebAuth config from the login fields, if a login URL was given.
+    let webAuth = null;
+    const loginUrl = ($("#authLoginUrl") && $("#authLoginUrl").value || "").trim();
+    if (loginUrl) {
+      const parseObj = (sel, label) => {
+        const raw = ($(sel) && $(sel).value || "").trim(); if (!raw) return {};
+        try { return JSON.parse(raw); } catch { throw new Error(`${label} must be valid JSON`); }
+      };
+      webAuth = {
+        login_url: loginUrl,
+        username: ($("#authUser").value || "").trim(),
+        password: ($("#authPass").value || "").trim(),
+        success_contains: ($("#authSuccess").value || "").trim(),
+        extra_fields: parseObj("#authExtraFields", "Extra form fields"),
+        extra_cookies: parseObj("#authCookies", "Extra cookies"),
+      };
+    }
     let res;
     if (state.tab === "zip") {
       if (!state.file) throw new Error("Choose a ZIP file first");
@@ -339,6 +381,7 @@ async function launch() {
       const target = ($("#target").value || "").trim();
       if (!target) throw new Error("Enter a target first");
       const body = { target, profile: state.profile, skip_tools: skip, auth_headers: auth, cloud_provider: $("#cloud").value || null };
+      if (webAuth) body.auth = webAuth;
       if (state.tab === "llm") {
         let tpl; try { tpl = JSON.parse($("#bodyTpl").value); } catch { throw new Error("Body template must be valid JSON"); }
         body.llm_endpoint = { url: target, body_template: tpl, response_path: $("#respPath").value.trim() || "reply" };

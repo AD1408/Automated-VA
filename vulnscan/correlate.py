@@ -126,6 +126,11 @@ _SITEWIDE = {"missing-csp", "cross-domain-js", "cors-misconfig", "clickjacking",
 
 
 def _canonical_type(f: Finding) -> str:
+    # A directory-listing / browsable-directory finding is reliably CWE-548 whatever the tool calls it
+    # (nikto's "configuration information may be available" never contains the word "listing"), so match
+    # on the CWE first — collapsed per path below, so /config/ and /docs/ stay distinct.
+    if "CWE-548" in (f.cwe or []):
+        return "directory-listing"
     # include the URL path so e.g. a nikto "Directory indexing found" at /ftp/ is recognised as the
     # ftp-directory class even though its title doesn't contain the word "ftp".
     path = urlsplit(f.location.url).path if f.location.url else ""
@@ -193,6 +198,34 @@ def _subsume_disclosures(findings: list[Finding]) -> list[Finding]:
     return [f for f in findings if id(f) not in drop]
 
 
+_OUTDATED_RX = re.compile(r"appears?\s+to\s+be\s+outdated|out[\s-]?of[\s-]?date|\boutdated\b|end.of.life|"
+                          r"no longer supported|\beol\b", re.I)
+_SERVER_RX = re.compile(r"apache|nginx|openssl|\bphp\b|\biis\b|httpd|\bserver\b", re.I)
+
+
+def _fold_outdated_server(findings: list[Finding]) -> list[Finding]:
+    """A tool's free-text '<server> appears to be outdated' note (nikto) is the SAME issue as the nmap
+    version-CVE rollup for that host — fold it in so it isn't a second, thinner copy. A JS/dependency
+    'outdated component' (CWE-1104) is a different issue and is left alone."""
+    rollups: dict[str, Finding] = {}
+    for f in findings:
+        if f.unconfirmed and (f.rule_id or "").startswith("outdated-service"):
+            rollups.setdefault(_host_of(f), f)
+    if not rollups:
+        return findings
+    drop: set[int] = set()
+    for f in findings:
+        if f.unconfirmed or "CWE-1104" in (f.cwe or []):
+            continue
+        if _OUTDATED_RX.search(f.title) and _SERVER_RX.search(f.title):
+            r = rollups.get(_host_of(f))
+            if r is not None and id(r) != id(f):
+                _merge_evidence(r, f)
+                r.sources = list(dict.fromkeys((r.sources or [r.tool]) + (f.sources or [f.tool])))
+                drop.add(id(f))
+    return [f for f in findings if id(f) not in drop]
+
+
 def _cwe_compatible(a: Finding, b: Finding) -> bool:
     """True when two findings can be the same issue by CWE: one carries no CWE, or they share one.
     Two findings with non-empty, disjoint CWE sets (e.g. CWE-200 vs CWE-1104) are different issues."""
@@ -237,6 +270,8 @@ def merge(findings: list[Finding]) -> list[Finding]:
         merged.append(f)
     # Fold co-located private-IP / info-disclosure findings into the real exposure at that URL
     merged = _subsume_disclosures(merged)
+    # Fold "<server> appears to be outdated" notes into the nmap version-CVE rollup for that host
+    merged = _fold_outdated_server(merged)
     # Cross-tool confirmation raises confidence
     for f in merged:
         if len(set(f.sources)) > 1 and f.confidence != Confidence.high:
@@ -557,12 +592,33 @@ def heuristic_triage(findings: list[Finding], log=print) -> int:
             flagged += 1
             continue
         # A tool-verified default login / auth bypass means the scanner actually authenticated — that is
-        # full account access, HIGH at minimum. Floor it so a low-severity template can't understate it.
+        # full account access, HIGH at minimum. Floor it, fix the mapping/guidance (default creds are
+        # CWE-1392, not the CWE-798 "secret committed to git" the template may carry), and give it a real
+        # remediation and description instead of the scanner template's boilerplate.
         rid = (f.rule_id or "").lower()
         if _verified_by_tool(f) and _re.search(r"default.?login|default.?credential|auth.?bypass", rid + " " + f.title.lower()):
-            if f.severity.rank < Severity.high.rank:
+            if f.severity.rank < Severity.critical.rank:
                 f.severity = Severity.high
             f.triage_outcome = f.triage_outcome or "confirmed"
+            if "auth" not in rid and "bypass" not in rid:  # a default-credentials finding specifically
+                f.cwe = ["CWE-1392"]
+                f.owasp = ["A07:2021"]  # Identification & Authentication Failures
+                if not f.remediation or "git history" in f.remediation.lower():
+                    f.remediation = ("Change or disable the default account and rotate its password. Enforce a "
+                                     "password change on first login, and block well-known default credentials. "
+                                     "Where possible remove the built-in/demo account entirely in production.")
+                f.description = ("The application still accepts a well-known default account: the scanner logged "
+                                 "in with the shipped default credentials, which grants an attacker full access "
+                                 "with no exploitation required. (Default credentials — CWE-1392.)")
+            continue
+        # A discovered admin/login page is informational, not a vulnerability and not a false positive —
+        # decide it deterministically so the LLM can't dismiss "Admin login page found" as "no login page".
+        if _re.search(r"\b(admin )?login (page|interface|portal) (found|discovered|detected)\b|admin login page|login panel",
+                      f.title.lower()) and f.severity.rank <= Severity.low.rank:
+            f.severity = Severity.info
+            f.triage_outcome = "confirmed"
+            f.triage_note = f.triage_note or "A login/admin page exists at this URL — informational, not a vulnerability."
+            continue
         # clickjacking / X-Frame-Options on non-page endpoints (websocket/polling, API, JSON) is a
         # false positive — those responses are never rendered in a frame
         url_l = (f.location.url or "").lower()

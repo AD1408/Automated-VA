@@ -236,13 +236,19 @@ def parse_nuclei(lines: list[str]) -> list[Finding]:
         if r.get("matched-at"):
             parts.append("matched-at: " + str(r["matched-at"]))
         evidence = "; ".join(parts) or "nuclei template matcher fired (the tool confirmed this condition)"
+        # include the actual request/response (nuclei -irr) so triage can see the proof, e.g. the 302 to
+        # index.php that shows a default login actually succeeded — not just the matched URL
+        if r.get("request"):
+            evidence += "\n\n--- request ---\n" + str(r["request"])[:700]
+        if r.get("response"):
+            evidence += "\n\n--- response ---\n" + str(r["response"])[:900]
         out.append(Finding(
             title=info.get("name") or r.get("template-id", ""), severity=Severity.parse(info.get("severity")),
             confidence=Confidence.high, tool="nuclei", rule_id=r.get("template-id", ""), category="web",
             description=info.get("description", "") or "", remediation=info.get("remediation", "") or "",
             references=refs if isinstance(refs, list) else [refs], cve=cves, cwe=cwes,
             cvss=cls.get("cvss-score"), verified_by_tool=True,
-            evidence=evidence[:500],
+            evidence=evidence[:2000],  # keep the request/response proof (clip() trims later if needed)
             location=Location(url=r.get("matched-at") or r.get("host")),
         ))
     return out
@@ -266,6 +272,7 @@ class NucleiScanner(Scanner):
             if not any(tdir.iterdir()):
                 raise RuntimeError("nuclei templates could not be downloaded (needs access to github.com)")
         cmd = [exe, "-u", ctx.base_url, "-t", str(tdir), "-jsonl", "-o", str(out), "-silent", "-severity", sev,
+               "-irr",  # include the matched request/response so triage sees proof (e.g. a successful default login)
                "-rl", "150", "-c", "25", "-ni", "-duc", "-exclude-tags", "dos,fuzz,intrusive", "-timeout", "8"]
         # Restrict to template classes that matter for one web app, and leave out the massive `cve` and
         # `tech` groups: on a single host they rarely fire yet make the run blow past the tool timeout

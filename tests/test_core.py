@@ -296,24 +296,47 @@ def test_jquery_outdated_not_folded_into_server_rollup():
     assert len(merge([rollup, jq])) == 2  # a JS dependency is a different issue
 
 
-def test_default_login_card_fixed_up():
-    from vulnscan.correlate import heuristic_triage
-    f = Finding(title="DVWA Default Login", tool="nuclei", severity=Severity.critical, rule_id="dvwa-default-login",
-                verified_by_tool=True, cwe=["CWE-798"], remediation="Remove the secret from git history.",
-                description="A test application for security professionals.", location=Location(url="http://dvwa/login.php"))
-    heuristic_triage([f], log=lambda *a: None)
-    assert f.severity == Severity.critical          # verified critical is preserved
-    assert f.cwe == ["CWE-1392"]                     # default credentials, not CWE-798
+def test_default_login_card_fixed_up_at_birth():
+    # the nuclei parser corrects mapping/wording so guidance (attached before triage) uses CWE-1392
+    from vulnscan.scanners.web import parse_nuclei
+    line = json.dumps({"template-id": "dvwa-default-login", "matched-at": "http://dvwa/login.php",
+                       "info": {"name": "DVWA Default Login", "severity": "critical",
+                                "description": "A test application for security professionals.",
+                                "remediation": "Remove the secret from git history.",
+                                "classification": {"cwe-id": ["CWE-798"]}}})
+    f = parse_nuclei([line])[0]
+    assert f.cwe == ["CWE-1392"]                      # default credentials, not CWE-798
     assert "git history" not in f.remediation.lower() and "default account" in f.remediation.lower()
     assert "test application" not in f.description.lower()
 
 
+def test_default_login_severity_floored_but_critical_preserved():
+    from vulnscan.correlate import heuristic_triage
+    crit = Finding(title="DVWA Default Login", tool="nuclei", severity=Severity.critical,
+                   rule_id="dvwa-default-login", verified_by_tool=True, location=Location(url="http://dvwa/login.php"))
+    low = Finding(title="Some Default Login", tool="nuclei", severity=Severity.low,
+                  rule_id="x-default-login", verified_by_tool=True, location=Location(url="http://x/"))
+    heuristic_triage([crit, low], log=lambda *a: None)
+    assert crit.severity == Severity.critical and low.severity == Severity.high
+
+
+def test_redaction_does_not_leak_value_or_field_name():
+    from vulnscan.scrub import redact
+    out, n = redact("password=password&user=admin")
+    assert n >= 1
+    assert "5e884898" not in out                      # no sha256 prefix of "password"
+    assert out.startswith("password=[REDACTED")       # the field NAME is kept, only the value redacted
+    assert "=password" not in out                      # the value itself is gone
+
+
 def test_admin_login_page_is_info_not_fp():
     from vulnscan.correlate import heuristic_triage
-    f = Finding(title="Admin login page found", tool="nikto", severity=Severity.low, rule_id="nikto-admin",
-                location=Location(url="http://dvwa/login.php"))
-    heuristic_triage([f], log=lambda *a: None)
-    assert f.severity == Severity.info and f.status == "open" and f.triage_outcome == "confirmed"
+    # nikto's real wording has a slash that broke the old regex
+    for title in ("Admin login page/section found.", "Login page found", "Admin interface found"):
+        f = Finding(title=title, tool="nikto", severity=Severity.low, rule_id="nikto-admin",
+                    location=Location(url="http://dvwa/login.php"))
+        heuristic_triage([f], log=lambda *a: None)
+        assert f.severity == Severity.info and f.status == "open" and f.triage_outcome == "confirmed", title
 
 
 def test_merge_keeps_different_directories_separate():

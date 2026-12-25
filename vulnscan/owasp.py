@@ -1,6 +1,8 @@
 """OWASP Top 10 (2025) and OWASP Top 10 for LLM Applications (2025) mapping."""
 from __future__ import annotations
 
+import re
+
 from .models import Finding
 
 OWASP_TOP10 = {
@@ -74,7 +76,18 @@ def normalise_cwe(values) -> list[str]:
     return out
 
 
+# A directory-listing / browsable-directory finding should carry CWE-548 whatever the tool called it,
+# so the merge (which collapses by CWE-548 + path) folds nuclei's, ZAP's and nikto's reports of the same
+# directory into one. Match tool wordings and template ids, incl. nikto's oblique "configuration
+# information may be available" check for an exposed directory.
+_DIRLIST_RX = re.compile(
+    r"director(y|ies).{0,20}(listing|browsing|indexing|enumerat)|\bindex of\b|autoindex|"
+    r"directory[-\s]?listing|dir[-\s]?listing|configuration information may be available", re.I)
+
+
 def map_finding(f: Finding) -> Finding:
+    if "CWE-548" not in (f.cwe or []) and _DIRLIST_RX.search(f"{f.title} {f.rule_id}"):
+        f.cwe = list(f.cwe or []) + ["CWE-548"]
     f.cwe = normalise_cwe(f.cwe)
     cats = list(f.owasp)
     for c in f.cwe:

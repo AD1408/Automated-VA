@@ -272,9 +272,11 @@ def merge(findings: list[Finding]) -> list[Finding]:
     merged = _subsume_disclosures(merged)
     # Fold "<server> appears to be outdated" notes into the nmap version-CVE rollup for that host
     merged = _fold_outdated_server(merged)
-    # Cross-tool confirmation raises confidence
+    # Cross-tool confirmation raises confidence — but NOT for unconfirmed, version-based findings: two
+    # tools reading the same version banner corroborate nothing, so a rollup must stay low-confidence
+    # until an actual check (OpenVAS, a nuclei CVE template) confirms it.
     for f in merged:
-        if len(set(f.sources)) > 1 and f.confidence != Confidence.high:
+        if not f.unconfirmed and len(set(f.sources)) > 1 and f.confidence != Confidence.high:
             f.confidence = Confidence.high
     return merged
 
@@ -592,29 +594,21 @@ def heuristic_triage(findings: list[Finding], log=print) -> int:
             flagged += 1
             continue
         # A tool-verified default login / auth bypass means the scanner actually authenticated — that is
-        # full account access, HIGH at minimum. Floor it, fix the mapping/guidance (default creds are
-        # CWE-1392, not the CWE-798 "secret committed to git" the template may carry), and give it a real
-        # remediation and description instead of the scanner template's boilerplate.
+        # full account access, HIGH at minimum. Floor the severity (mapping/description/remediation are
+        # already set correctly at the scanner, so guidance is attached by the right CWE before triage).
         rid = (f.rule_id or "").lower()
         if _verified_by_tool(f) and _re.search(r"default.?login|default.?credential|auth.?bypass", rid + " " + f.title.lower()):
             if f.severity.rank < Severity.critical.rank:
                 f.severity = Severity.high
             f.triage_outcome = f.triage_outcome or "confirmed"
-            if "auth" not in rid and "bypass" not in rid:  # a default-credentials finding specifically
-                f.cwe = ["CWE-1392"]
-                f.owasp = ["A07:2021"]  # Identification & Authentication Failures
-                if not f.remediation or "git history" in f.remediation.lower():
-                    f.remediation = ("Change or disable the default account and rotate its password. Enforce a "
-                                     "password change on first login, and block well-known default credentials. "
-                                     "Where possible remove the built-in/demo account entirely in production.")
-                f.description = ("The application still accepts a well-known default account: the scanner logged "
-                                 "in with the shipped default credentials, which grants an attacker full access "
-                                 "with no exploitation required. (Default credentials — CWE-1392.)")
             continue
         # A discovered admin/login page is informational, not a vulnerability and not a false positive —
-        # decide it deterministically so the LLM can't dismiss "Admin login page found" as "no login page".
-        if _re.search(r"\b(admin )?login (page|interface|portal) (found|discovered|detected)\b|admin login page|login panel",
-                      f.title.lower()) and f.severity.rank <= Severity.low.rank:
+        # decide it deterministically so the LLM can't dismiss "Admin login page/section found" (nikto's
+        # wording, slashes and all) as "no login page". Match login+page-ish words anywhere in the title.
+        tl = f.title.lower()
+        if f.severity.rank <= Severity.low.rank and (
+                _re.search(r"\blogin\b.*\b(page|panel|section|portal|interface|form)\b", tl)
+                or _re.search(r"\badmin\b.*\b(login|panel|interface|console|portal|section)\b", tl)):
             f.severity = Severity.info
             f.triage_outcome = "confirmed"
             f.triage_note = f.triage_note or "A login/admin page exists at this URL — informational, not a vulnerability."

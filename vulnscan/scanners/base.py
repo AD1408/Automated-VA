@@ -43,6 +43,7 @@ class ScanContext:
     base_url: str | None = None  # website to test
     host: str | None = None
     recon: dict = field(default_factory=dict)
+    notes: dict = field(default_factory=dict)  # tool name -> short note shown in the Tool runs table (even on success)
     crawled_urls: set[str] = field(default_factory=set)  # filled by ZAP spider, used by sqlmap etc.
     page_texts: dict[str, str] = field(default_factory=dict)  # url -> text, for prompt-guard
     log: Callable[[str], None] = print

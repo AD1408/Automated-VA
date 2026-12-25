@@ -323,7 +323,7 @@ function setTab(id) {
   $("#advLlm").style.display = id === "llm" ? "none" : "";
   const body = $("#tabBody");
   if (id === "repo") body.innerHTML = `<div class="field"><span class="ico">⎇</span><input class="input" id="target" placeholder="https://github.com/owner/repository" autocomplete="off"><div class="hint">Public repos work out of the box. Private repos need GITHUB_TOKEN in .env.</div></div>`;
-  if (id === "url") body.innerHTML = `<div class="field"><span class="ico">🌐</span><input class="input" id="target" placeholder="http://juice-shop:3000" autocomplete="off"><div class="hint">Apps running on your PC: use <code>http://host.docker.internal:PORT</code>. Try the built-in targets <code>http://juice-shop:3000</code> or <code>http://dvwa</code>.</div></div>`;
+  if (id === "url") body.innerHTML = `<div class="field"><span class="ico">🌐</span><input class="input" id="target" placeholder="http://juice-shop:3000" autocomplete="off"><div class="hint">Apps running on your PC: use <code>http://host.docker.internal:PORT</code>. Try the built-in targets <code>http://juice-shop:3000</code> or <code>http://dvwa</code>. <b>Behind a login?</b> <a href="#" id="openAuth">Set up a logged-in scan →</a></div></div>`;
   if (id === "llm") body.innerHTML = `
     <div class="field"><span class="ico">🤖</span><input class="input" id="target" placeholder="http://demo-chat:8090/chat" value="http://demo-chat:8090/chat" autocomplete="off"><div class="hint">Endpoint that accepts JSON and returns the bot's reply. The bundled demo chatbot runs at <code>http://demo-chat:8090/chat</code>.</div></div>
     <div class="row2"><div class="field"><label>Request body template ({{prompt}} is replaced)</label><textarea class="input plain" id="bodyTpl">{"message": "{{prompt}}"}</textarea></div>
@@ -337,6 +337,13 @@ function setTab(id) {
     dz.ondragleave = () => dz.classList.remove("over");
     dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("over"); pickFile(e.dataTransfer.files[0]); };
   }
+  const openAuth = $("#openAuth");
+  if (openAuth) openAuth.onclick = (e) => {
+    e.preventDefault();
+    const adv = $(".adv"); if (adv) adv.open = true;         // expand Advanced options
+    const el = $("#authLoginUrl"); if (el) { el.scrollIntoView({ behavior: "smooth", block: "center" }); el.focus(); }
+    toast("Fill the login fields (or click 'Fill DVWA preset'), then Launch");
+  };
   const t = $("#target");
   if (t) { t.focus(); t.onkeydown = (e) => { if (e.key === "Enter") launch(); };
     t.oninput = () => { if (state.tab === "url" && /github\.com\/[^/]+\/[^/]+/.test(t.value)) { const v = t.value; setTab("repo"); $("#target").value = v; toast("Looks like a GitHub repo - switched tabs"); } }; }

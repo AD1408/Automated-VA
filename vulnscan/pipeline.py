@@ -303,8 +303,13 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
                 how = "HTTP probing" if s.needs in ("web", "llm") else "in-process analysis"
                 _cmd_sink(f"({how}) {s.description or s.name}")
             th.cmd_sink = None  # type: ignore[attr-defined]
-            tool_runs.append(ToolRun(tool=s.name, status=status, reason=reason, started_at=started, duration_s=dur,
+            # a scanner can record a short diagnostic note (e.g. OpenVAS: feed/host/raw-results) that is
+            # shown in the Tool runs table even when the run succeeded with zero findings
+            note = ctx.notes.pop(s.name, "")
+            run_reason = reason or note
+            tool_runs.append(ToolRun(tool=s.name, status=status, reason=run_reason, started_at=started, duration_s=dur,
                                      findings=len(out), commands=cmds))
+            reason = run_reason
             progress.tool(s.name, status=status.value, reason=reason, findings=len(out), duration=dur)
             progress.log(f"{s.name}: {status.value} in {dur}s, {len(out)} findings" + (f" ({reason})" if reason else ""))
             progress.add_findings(out)

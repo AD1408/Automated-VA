@@ -237,6 +237,8 @@ class OpenVASScanner(Scanner):
                              or gmp.get_scan_config_nvts().xpath("count/text()") or ["?"])[0]
             except Exception:  # noqa: BLE001 - diagnostics must never fail the scan
                 nvt_total = "?"
+            reached = "yes" if str(hosts_alive) not in ("0", "?") else "no"
+            ctx.notes["openvas"] = f"feed NVTs: {nvt_total}, target reached: {reached}, raw results: {len(results)}"
             ctx.log(f"openvas: {len(results)} result(s) at QoD>=30; hosts responding: {hosts_alive}; "
                     f"feed NVT count: {nvt_total}")
             if not results:

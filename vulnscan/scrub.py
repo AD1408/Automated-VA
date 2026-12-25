@@ -1,14 +1,16 @@
 """Redact secrets the scanners may capture before they are stored or shown.
 
 A security tool must not become a place where discovered secrets sit in clear text. Any
-credential captured in a finding's evidence/description is replaced with an irreversible
-tag `[REDACTED:<sha256[:8]>]`. The short hash lets you tell two occurrences apart and
-confirm a fix without ever persisting the secret itself.
+credential captured in a finding's evidence/description is replaced with `[REDACTED]`, or
+`[REDACTED:<id>]` where the id is a RANDOM token (not derived from the secret) so two
+occurrences of the same value can still be told apart without leaking anything about it.
+Deriving the tag from the secret's own hash (as an earlier version did) leaks it: a short
+sha256 prefix of a common password like "password" is trivially reversed by a dictionary.
 """
 from __future__ import annotations
 
-import hashlib
 import re
+import secrets as _secrets
 
 from .models import Finding
 
@@ -25,34 +27,37 @@ _PATTERNS = [
     re.compile(r"\b(?:AccountKey|SharedAccessKey)=[A-Za-z0-9+/=]{20,}"),  # Azure
     re.compile(r"(?i)\b(?:api[_-]?key|secret|passwd|password|token|authorization)\b\s*[:=]\s*[\"']?([A-Za-z0-9/+_\-]{8,})[\"']?"),
 ]
-_TAG = "[REDACTED:{h}]"
-
-
-def _hash(s: str) -> str:
-    return hashlib.sha256(s.encode("utf-8", "ignore")).hexdigest()[:8]
-
-
 def redact(text: str) -> tuple[str, int]:
-    """Return (scrubbed_text, count_redacted)."""
+    """Return (scrubbed_text, count_redacted). Each distinct secret gets a random, non-reversible id so
+    repeated occurrences match, but the tag reveals nothing about the value."""
     if not text:
         return text, 0
     count = 0
+    ids: dict[str, str] = {}
+
+    def _tag(secret: str) -> str:
+        if secret not in ids:
+            ids[secret] = _secrets.token_hex(3)  # random id, independent of the secret's content
+        return f"[REDACTED:{ids[secret]}]"
 
     def _sub_full(m: re.Match) -> str:
         nonlocal count
         count += 1
-        return _TAG.format(h=_hash(m.group(0)))
+        return _tag(m.group(0))
 
     def _sub_group(m: re.Match) -> str:
         nonlocal count
         count += 1
-        secret = m.group(1)
-        return m.group(0).replace(secret, _TAG.format(h=_hash(secret)))
+        # Replace ONLY the value (group 1) by its position, so a field name that happens to equal the
+        # value (e.g. "password=password") keeps its name: "password=[REDACTED:..]".
+        s, e = m.start(1) - m.start(0), m.end(1) - m.start(0)
+        whole = m.group(0)
+        return whole[:s] + _tag(m.group(1)) + whole[e:]
 
     out = text
     for pat in _PATTERNS[:-1]:
         out = pat.sub(_sub_full, out)
-    out = _PATTERNS[-1].sub(_sub_group, out)  # keyword=value: keep the key, redact the value
+    out = _PATTERNS[-1].sub(_sub_group, out)  # keyword=value: keep the key, redact the value only
     return out, count
 
 

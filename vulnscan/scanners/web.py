@@ -242,10 +242,25 @@ def parse_nuclei(lines: list[str]) -> list[Finding]:
             evidence += "\n\n--- request ---\n" + str(r["request"])[:700]
         if r.get("response"):
             evidence += "\n\n--- response ---\n" + str(r["response"])[:900]
+        tid = (r.get("template-id", "") + " " + (info.get("name") or "")).lower()
+        description = info.get("description", "") or ""
+        remediation = info.get("remediation", "") or ""
+        # Default-login / default-credentials: fix the mapping and wording AT BIRTH (before merge/guidance
+        # run) so the finding is CWE-1392 from the start — its guidance then looks up CWE-1392, not the
+        # CWE-798 "secret in git history" text, and OWASP derives to A07. The description/remediation are
+        # made app-agnostic instead of the template's "a test application for security professionals".
+        if re.search(r"default.?login|default.?credential", tid):
+            cwes = ["CWE-1392"]
+            description = ("The application still accepts a well-known default account: the scanner logged in "
+                           "with the shipped default credentials, granting full access with no exploitation "
+                           "required. (Use of default credentials — CWE-1392.)")
+            remediation = ("Change or disable the default account and rotate its password. Enforce a password "
+                           "change on first login, block well-known default credentials, and remove built-in/"
+                           "demo accounts in production.")
         out.append(Finding(
             title=info.get("name") or r.get("template-id", ""), severity=Severity.parse(info.get("severity")),
             confidence=Confidence.high, tool="nuclei", rule_id=r.get("template-id", ""), category="web",
-            description=info.get("description", "") or "", remediation=info.get("remediation", "") or "",
+            description=description, remediation=remediation,
             references=refs if isinstance(refs, list) else [refs], cve=cves, cwe=cwes,
             cvss=cls.get("cvss-score"), verified_by_tool=True,
             evidence=evidence[:2000],  # keep the request/response proof (clip() trims later if needed)

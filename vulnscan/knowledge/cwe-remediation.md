@@ -21,6 +21,12 @@ Use the framework's anti-CSRF tokens for state-changing requests, SameSite=Lax/S
 ## CWE-798 Hard-coded Credentials
 Revoke and rotate the exposed credential first. Remove it from git history (git filter-repo or BFG), load secrets from environment variables or a secret manager, and add pre-commit secret scanning (gitleaks).
 
+## CWE-1392 Use of Default Credentials
+Change or disable the shipped default account immediately and rotate its password. Force a password change on first login, block well-known default username/password pairs, and remove built-in demo/admin accounts before production. Where an account must exist, require a strong unique secret set at install time, not a documented default.
+
+## CWE-548 Exposure of Information Through Directory Listing
+Disable automatic directory indexing on the web server (Apache: `Options -Indexes`; nginx: `autoindex off;`), or add an index file. Serve only the specific files an application needs, move sensitive files outside the web root, and return 403/404 for directory paths.
+
 ## CWE-502 Deserialization of Untrusted Data
 Do not unpickle, unmarshal or deserialize untrusted data; use JSON with schema validation. For ML models use safetensors and torch.load(weights_only=True).
 

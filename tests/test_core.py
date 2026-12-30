@@ -353,6 +353,9 @@ def test_directory_listings_collapse_sitewide_listing_all_paths():
     assert len(out) == 1
     ev = out[0].evidence
     assert "/config/" in ev and "/docs/" in ev and "/dvwa/" in ev  # all paths listed in the one finding
+    assert out[0].title == "Directory listing enabled (3 locations)"      # neutral title, not a template name
+    loc = out[0].location.file or out[0].location.url or out[0].location.host or out[0].location.component
+    assert "/config/" in loc and "/docs/" in loc and "/dvwa/" in loc      # location field lists every path
 
 
 def test_merge_dedups_samesite_cookie_despite_different_cwe():

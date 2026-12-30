@@ -27,6 +27,29 @@ def _loc_label(f: Finding) -> str:
     return loc.file or loc.host or ""
 
 
+def _finalise_directory_listings(findings: list[Finding]) -> None:
+    """Give the collapsed directory-listing finding a neutral title and a location that reflects ALL the
+    affected directories, instead of inheriting one tool's template title and a single path."""
+    for f in findings:
+        if "CWE-548" not in (f.cwe or []):
+            continue
+        paths = _re.findall(r"• directory listing at (\S+)", f.evidence or "")
+        seen: list[str] = []
+        for p in paths:
+            if p not in seen:
+                seen.append(p)
+        if len(seen) <= 1:
+            continue  # a single-location listing keeps its specific title/location
+        f.title = f"Directory listing enabled ({len(seen)} locations)"
+        host = _host_of(f)
+        # The report's location column renders the first non-empty of file/url/host/component, so clear the
+        # single-path url/file/host and put the full host+paths list in component, so ALL paths are shown.
+        f.location.url = ""
+        f.location.file = None
+        f.location.host = ""
+        f.location.component = (f"{host}: " if host else "") + ", ".join(seen)
+
+
 def _note_path(cur: Finding, f: Finding) -> None:
     """Record a directory-listing path on the collapsed finding so one 'Directory listing' finding
     lists every affected directory (/config/, /docs/, /dvwa/, …) instead of splitting per path."""
@@ -289,6 +312,7 @@ def merge(findings: list[Finding]) -> list[Finding]:
     merged = _subsume_disclosures(merged)
     # Fold "<server> appears to be outdated" notes into the nmap version-CVE rollup for that host
     merged = _fold_outdated_server(merged)
+    _finalise_directory_listings(merged)
     # Cross-tool confirmation raises confidence — but NOT for unconfirmed, version-based findings: two
     # tools reading the same version banner corroborate nothing, so a rollup must stay low-confidence
     # until an actual check (OpenVAS, a nuclei CVE template) confirms it.

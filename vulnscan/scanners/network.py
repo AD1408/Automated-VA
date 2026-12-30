@@ -1,7 +1,9 @@
 """Network / host scanners: Nmap (+vulners NSE) and OpenVAS (Greenbone Community Edition)."""
 from __future__ import annotations
 
+import os
 import re
+import socket
 import time
 try:
     from defusedxml import ElementTree as ET  # hardened XML parsing (blocks XXE/entity bombs)
@@ -14,6 +16,34 @@ from ..models import Confidence, Finding, Location, Severity
 from ..runner import ToolNotInstalled, ToolSkipped, require, run
 from ..scope import ensure_in_scope
 from .base import ScanContext, Scanner
+
+# DVWA (and only DVWA, by default) runs as a Docker service whose name the Greenbone scanner cannot
+# resolve across container networks, so OpenVAS reports "target reached: no" on a name it can't look up.
+# For these hosts ONLY, resolve the name to an IP from the worker (which shares the targets' Docker DNS)
+# and hand OpenVAS the address. Every other target — real websites, juice-shop, anything else — is left
+# exactly as-is. Override the set with OPENVAS_RESOLVE_HOSTS (comma-separated) if other service names
+# need the same treatment.
+_OPENVAS_RESOLVE_HOSTS = {
+    h.strip().lower() for h in os.getenv("OPENVAS_RESOLVE_HOSTS", "dvwa").split(",") if h.strip()
+}
+
+
+def _openvas_target_host(host: str, log) -> str:
+    """Return the host OpenVAS should scan: the original host for everything except the opt-in docker
+    service names (DVWA by default), which are resolved to an IP the scanner can actually route to."""
+    if host.lower() not in _OPENVAS_RESOLVE_HOSTS:
+        return host  # all other targets are untouched
+    try:
+        ip = socket.gethostbyname(host)
+    except OSError as e:  # noqa: BLE001 - fall back to the name; the diagnostic will explain any failure
+        log(f"openvas: could not resolve {host!r} to an IP ({e}); handing the scanner the name as-is")
+        return host
+    if ip == host:
+        return host
+    log(f"openvas: resolved {host!r} -> {ip} so the Greenbone scanner (on a separate container network) "
+        "can reach it by address instead of a docker service name it can't look up")
+    return ip
+
 
 RISKY_PORTS = {
     21: "FTP", 23: "Telnet", 445: "SMB", 1433: "MSSQL", 1521: "Oracle DB", 2375: "Docker API (unauthenticated)",
@@ -197,7 +227,8 @@ class OpenVASScanner(Scanner):
                     "'bash scripts/openvas.sh reset-password' — then recreate the worker. "
                     f"({e})") from e
             name = f"vulnscan-{ctx.scan_id}"
-            target_id = gmp.create_target(name=name, hosts=[ctx.host], port_list_id=ALL_IANA_TCP).get("id")
+            scan_host = _openvas_target_host(ctx.host, ctx.log)
+            target_id = gmp.create_target(name=name, hosts=[scan_host], port_list_id=ALL_IANA_TCP).get("id")
             task_id = gmp.create_task(name=name, config_id=FULL_AND_FAST, target_id=target_id,
                                       scanner_id=OPENVAS_SCANNER).get("id")
             report_id = gmp.start_task(task_id).xpath("report_id/text()")[0]

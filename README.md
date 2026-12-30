@@ -120,6 +120,11 @@ curl -s -X POST http://localhost:8000/api/scans -H "Content-Type: application/js
     (`docker network connect automated-va_default ospd-openvas`), or (b) scanning a reachable IP /
     `host.docker.internal` instead of the service name. Feed must also be synced (Administration →
     Feed Status in the Greenbone UI) before any checks run.
+  * For the bundled **DVWA** target specifically, the worker now resolves the `dvwa` service name to its
+    container IP and hands OpenVAS the address (the scanner can't resolve docker service names across
+    networks). Other targets are unchanged. To extend this to more service names, set
+    `OPENVAS_RESOLVE_HOSTS=dvwa,other-svc` in `.env`. You still need the two containers on routable
+    networks (the `docker network connect` above).
 * **garak / Prowler**: set `INSTALL_GARAK=true` / `INSTALL_PROWLER=true` in `.env`, then `docker compose build`.
 * **Better or lighter LLM**: change `LLM_PROVIDER` / `LLM_MODEL` in `.env` (see comments there).
 * **Full CWE knowledge base**: `docker exec vulnscan-api python scripts/build_kb.py`.

@@ -403,6 +403,25 @@ def test_login_reason_reported_on_failure():
     assert ok is False and reason and "failed" in reason.lower()
 
 
+def test_openvas_resolves_dvwa_only_leaving_other_targets_untouched(monkeypatch):
+    from vulnscan.scanners import network
+    monkeypatch.setattr(network.socket, "gethostbyname", lambda h: "172.20.0.5" if h == "dvwa" else h)
+    logs = []
+    # DVWA is resolved to an IP the Greenbone scanner can route to
+    assert network._openvas_target_host("dvwa", logs.append) == "172.20.0.5"
+    # every other target — real sites and other docker services — is handed to OpenVAS unchanged
+    assert network._openvas_target_host("example.com", logs.append) == "example.com"
+    assert network._openvas_target_host("juice-shop", logs.append) == "juice-shop"
+
+
+def test_openvas_dvwa_resolution_falls_back_to_name_when_unresolvable(monkeypatch):
+    from vulnscan.scanners import network
+    def boom(_h):
+        raise OSError("Name or service not known")
+    monkeypatch.setattr(network.socket, "gethostbyname", boom)
+    assert network._openvas_target_host("dvwa", lambda *_: None) == "dvwa"  # graceful, never crashes
+
+
 def test_nmap_collapses_version_cves_into_one_unconfirmed():
     from vulnscan.scanners.network import parse_nmap_xml
     out = ("CVE-2021-1234\t9.8\nCVE-2021-5678\t7.5\nCVE-2021-9012\t5.0")

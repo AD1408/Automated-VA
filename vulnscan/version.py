@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 
 # date-feature tag; bump on every report-affecting change
-BUILD_TAG = "2026-12-30-dirlist-neutral-title+all-paths-in-location"
+BUILD_TAG = "2026-12-30-openvas-resolve-dvwa-to-ip"
 
 
 def build_tag() -> str:

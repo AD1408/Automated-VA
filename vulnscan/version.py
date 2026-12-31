@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 
 # date-feature tag; bump on every report-affecting change
-BUILD_TAG = "2026-12-31b-openvas-worker-net-autodetect+consider-alive"
+BUILD_TAG = "2026-12-31c-openvas-resolve-any-host+nikto-softpage-fp+nikto-title-path"
 
 
 def build_tag() -> str:

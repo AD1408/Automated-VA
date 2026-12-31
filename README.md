@@ -115,14 +115,13 @@ curl -s -X POST http://localhost:8000/api/scans -H "Content-Type: application/js
   * OpenVAS is heavy (~4–8 GB) — give Docker Desktop **≥12 GB RAM**, or other containers (ZAP) may
     be killed mid-scan. OpenVAS runs in its own Docker network, so by default the Greenbone scanner can't
     reach VulnScan's internal containers (e.g. `dvwa`, `juice-shop`) and every run reports
-    `target reached: no`. **This is now handled automatically:** `bash scripts/openvas.sh up` connects
-    the Greenbone scanner to VulnScan's `vulnscan` network, and for the bundled **DVWA** target the
-    worker resolves the `dvwa` service name to its container IP and hands OpenVAS the address (the scanner
-    can't resolve docker service names). Other targets are unchanged; extend the resolve list with
-    `OPENVAS_RESOLVE_HOSTS=dvwa,other-svc` in `.env` if needed. `bash scripts/openvas.sh doctor` now
-    reports whether the scanner is on the `vulnscan` network. If you ever need to connect it by hand:
-    `docker network connect vulnscan <ospd-openvas-container>`. The feed must also be synced
-    (Administration → Feed Status in the Greenbone UI) before any checks run.
+    `target reached: no`. **This is now handled automatically for any target:** (1) `bash scripts/openvas.sh up`
+    auto-detects the worker's docker network (e.g. `vulnscan_default`) and connects the Greenbone scanner
+    to it, and (2) the worker resolves the target hostname to its container IP before handing it to OpenVAS
+    (the scanner can't resolve docker service names), forcing an "alive" scan for private/docker IPs that
+    don't answer ping. `bash scripts/openvas.sh doctor` reports whether the scanner shares the worker's
+    network. To connect it by hand: `docker network connect <worker-network> <ospd-openvas-container>`. The
+    feed must also be synced (Administration → Feed Status in the Greenbone UI) before any checks run.
 * **garak / Prowler**: set `INSTALL_GARAK=true` / `INSTALL_PROWLER=true` in `.env`, then `docker compose build`.
 * **Better or lighter LLM**: change `LLM_PROVIDER` / `LLM_MODEL` in `.env` (see comments there).
 * **Full CWE knowledge base**: `docker exec vulnscan-api python scripts/build_kb.py`.

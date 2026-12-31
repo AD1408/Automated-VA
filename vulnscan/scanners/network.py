@@ -1,7 +1,7 @@
 """Network / host scanners: Nmap (+vulners NSE) and OpenVAS (Greenbone Community Edition)."""
 from __future__ import annotations
 
-import os
+import ipaddress
 import re
 import socket
 import time
@@ -17,22 +17,23 @@ from ..runner import ToolNotInstalled, ToolSkipped, require, run
 from ..scope import ensure_in_scope
 from .base import ScanContext, Scanner
 
-# DVWA (and only DVWA, by default) runs as a Docker service whose name the Greenbone scanner cannot
-# resolve across container networks, so OpenVAS reports "target reached: no" on a name it can't look up.
-# For these hosts ONLY, resolve the name to an IP from the worker (which shares the targets' Docker DNS)
-# and hand OpenVAS the address. Every other target — real websites, juice-shop, anything else — is left
-# exactly as-is. Override the set with OPENVAS_RESOLVE_HOSTS (comma-separated) if other service names
-# need the same treatment.
-_OPENVAS_RESOLVE_HOSTS = {
-    h.strip().lower() for h in os.getenv("OPENVAS_RESOLVE_HOSTS", "dvwa").split(",") if h.strip()
-}
+def _is_ip(s: str) -> bool:
+    try:
+        ipaddress.ip_address(s)
+        return True
+    except ValueError:
+        return False
 
 
 def _openvas_target_host(host: str, log) -> str:
-    """Return the host OpenVAS should scan: the original host for everything except the opt-in docker
-    service names (DVWA by default), which are resolved to an IP the scanner can actually route to."""
-    if host.lower() not in _OPENVAS_RESOLVE_HOSTS:
-        return host  # all other targets are untouched
+    """Resolve the target hostname to an IP for OpenVAS. The Greenbone scanner runs in its own container
+    and can't resolve docker service names (dvwa, juice-shop, …) across networks, so it reports
+    'target reached: no' on a name it can't look up. The worker shares the targets' DNS, so it resolves
+    the name here and hands OpenVAS the address. Works for ANY target: an IP is returned unchanged, an
+    external hostname resolves to its public IP (which OpenVAS can scan directly), and an unresolvable
+    name falls back to itself so the run never crashes."""
+    if _is_ip(host):
+        return host
     try:
         ip = socket.gethostbyname(host)
     except OSError as e:  # noqa: BLE001 - fall back to the name; the diagnostic will explain any failure
@@ -40,8 +41,8 @@ def _openvas_target_host(host: str, log) -> str:
         return host
     if ip == host:
         return host
-    log(f"openvas: resolved {host!r} -> {ip} so the Greenbone scanner (on a separate container network) "
-        "can reach it by address instead of a docker service name it can't look up")
+    log(f"openvas: resolved {host!r} -> {ip} so the Greenbone scanner (separate container network) can "
+        "reach it by address instead of a service name it can't look up")
     return ip
 
 
@@ -229,11 +230,11 @@ class OpenVASScanner(Scanner):
             name = f"vulnscan-{ctx.scan_id}"
             scan_host = _openvas_target_host(ctx.host, ctx.log)
             target_kw = {"name": name, "hosts": [scan_host], "port_list_id": ALL_IANA_TCP}
-            # For the resolved docker targets (DVWA) force "consider alive": a container often doesn't
-            # answer OpenVAS's default ping (ICMP/ARP), which otherwise makes the scanner declare the host
-            # dead and skip it ("target reached: no") even once it's on the right network. Other targets
-            # keep the default alive test, so nothing changes for real websites.
-            if scan_host != ctx.host:
+            # For internal / docker targets (a private-range IP) force "consider alive": a container often
+            # doesn't answer OpenVAS's default ping (ICMP/ARP), which otherwise makes the scanner declare
+            # the host dead and skip it ("target reached: no") even once it's on the right network. Public
+            # targets keep the default alive test so we don't waste the full scan on a genuinely dead host.
+            if _is_ip(scan_host) and ipaddress.ip_address(scan_host).is_private:
                 try:
                     from gvm.protocols.gmp.requests import AliveTest  # modern python-gvm
                 except ImportError:  # pragma: no cover

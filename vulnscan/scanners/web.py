@@ -342,14 +342,30 @@ def parse_nikto(data, spa: bool = False) -> list[Finding]:
             desc += ("\n\nThis target returns HTTP 200 for non-existent paths (single-page app), so nikto's "
                      "'found' result does not prove the file/endpoint actually exists — verify manually.")
         soft = many or spa  # unreliable on a 200-for-everything app
-        out.append(Finding(
-            title=key[:140] + (f" ({len(items)} paths)" if len(items) > 1 else ""),
+        # Keep the leading path in the title — grouping strips "/robots.txt:" to fold similar messages,
+        # but a single-path finding must still read "/robots.txt: contains 1 entry…", not a bare clause.
+        first_path = urlparse(url).path or ""
+        if len(items) == 1 and first_path not in ("", "/") and first_path not in key:
+            title = f"{first_path}: {key}"[:160]
+        else:
+            title = key[:140] + (f" ({len(items)} paths)" if len(items) > 1 else "")
+        f = Finding(
+            title=title,
             severity=Severity.info if soft and sev == Severity.low else sev,
             confidence=Confidence.low if soft else Confidence.medium, tool="nikto", rule_id=str(v.get("id", "")),
             category="web", description=desc, references=[],  # nikto's auto-refs are noisy/off-topic; RAG gives guidance by CWE
             evidence="\n".join(u for u in urls[:15]) if len(urls) > 1 else "",
             location=Location(url=url, method=v.get("method")),
-        ))
+        )
+        # A large group of "file found" guesses (e.g. 70 backup/cert paths) on a catch-all app is noise:
+        # nikto flagged them only because the app answers the same page for every path. Drop them to the
+        # false-positive appendix (not just INFO) — the response for every one matches the catch-all page.
+        if many:
+            f.status = "likely_false_positive"
+            f.triage_outcome = "false_positive"
+            f.triage_note = (f"{len(items)} paths reported, but this app returns the same response for "
+                             "non-existent paths, so these 'found' results don't prove the files exist.")
+        out.append(f)
     return out
 
 
@@ -377,15 +393,24 @@ class NiktoScanner(Scanner):
 
 
 def _returns_200_for_anything(base_url: str) -> bool:
-    """A single-page app serves its index (HTTP 200) for any path, so 'file found' scans are
-    unreliable. Probe a random path that cannot exist; if it still returns 200, it's a catch-all."""
+    """Generic fake-page (soft-404 / catch-all) detector: request TWO different paths that cannot exist
+    and compare what comes back. If both random paths return the same successful response (same status and
+    near-identical body), the app serves a stand-in page for everything, so any tool's 'file found' result
+    is unreliable. Covers both plain 200 catch-alls and 200-with-custom-page soft-404s — not just status."""
+    import hashlib
     import secrets
-    probe = base_url.rstrip("/") + "/vulnscan-nope-" + secrets.token_hex(8) + ".txt"
-    try:
-        r = httpx.get(probe, timeout=10, follow_redirects=True, verify=False)  # nosec B501 - reachability probe only
-        return r.status_code == 200
-    except httpx.HTTPError:
-        return False
+    sigs = []
+    for _ in range(2):
+        probe = base_url.rstrip("/") + "/vulnscan-nope-" + secrets.token_hex(8) + ".html"
+        try:
+            r = httpx.get(probe, timeout=10, follow_redirects=True, verify=False)  # nosec B501 - reachability probe only
+        except httpx.HTTPError:
+            return False
+        body = re.sub(r"\s+", " ", r.text or "").strip()
+        sigs.append((r.status_code, len(body), hashlib.sha1(body[:4096].encode("utf-8", "ignore")).hexdigest()))  # nosec B324 - signature, not security
+    (s0, l0, h0), (s1, l1, h1) = sigs
+    # two distinct non-existent paths answered the same way, with a non-error status -> catch-all
+    return s0 == s1 and s0 < 400 and (h0 == h1 or abs(l0 - l1) <= max(64, int(l0 * 0.05)))
 
 
 # ============================================================ OWASP ZAP

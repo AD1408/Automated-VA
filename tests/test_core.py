@@ -403,23 +403,46 @@ def test_login_reason_reported_on_failure():
     assert ok is False and reason and "failed" in reason.lower()
 
 
-def test_openvas_resolves_dvwa_only_leaving_other_targets_untouched(monkeypatch):
+def test_openvas_resolves_any_hostname_to_ip(monkeypatch):
     from vulnscan.scanners import network
-    monkeypatch.setattr(network.socket, "gethostbyname", lambda h: "172.20.0.5" if h == "dvwa" else h)
+    ips = {"dvwa": "172.18.0.8", "juice-shop": "172.18.0.6", "example.com": "93.184.216.34"}
+    monkeypatch.setattr(network.socket, "gethostbyname", lambda h: ips.get(h, h))
     logs = []
-    # DVWA is resolved to an IP the Greenbone scanner can route to
-    assert network._openvas_target_host("dvwa", logs.append) == "172.20.0.5"
-    # every other target — real sites and other docker services — is handed to OpenVAS unchanged
-    assert network._openvas_target_host("example.com", logs.append) == "example.com"
-    assert network._openvas_target_host("juice-shop", logs.append) == "juice-shop"
+    # resolution is generic now — every docker service name AND external host maps to its IP
+    assert network._openvas_target_host("dvwa", logs.append) == "172.18.0.8"
+    assert network._openvas_target_host("juice-shop", logs.append) == "172.18.0.6"
+    assert network._openvas_target_host("example.com", logs.append) == "93.184.216.34"
+    # an address is handed through unchanged (no pointless re-resolve)
+    assert network._openvas_target_host("10.0.0.5", logs.append) == "10.0.0.5"
 
 
-def test_openvas_dvwa_resolution_falls_back_to_name_when_unresolvable(monkeypatch):
+def test_openvas_resolution_falls_back_to_name_when_unresolvable(monkeypatch):
     from vulnscan.scanners import network
     def boom(_h):
         raise OSError("Name or service not known")
     monkeypatch.setattr(network.socket, "gethostbyname", boom)
-    assert network._openvas_target_host("dvwa", lambda *_: None) == "dvwa"  # graceful, never crashes
+    assert network._openvas_target_host("juice-shop", lambda *_: None) == "juice-shop"  # graceful
+
+
+def test_nikto_keeps_leading_path_in_title():
+    from vulnscan.scanners.web import parse_nikto
+    data = {"host": "juice-shop", "port": "3000", "vulnerabilities": [
+        {"id": "1", "url": "/robots.txt", "msg": "/robots.txt: contains 1 entry which should be manually viewed."},
+    ]}
+    out = parse_nikto(data, spa=False)
+    assert len(out) == 1
+    assert out[0].title.startswith("/robots.txt:")  # subject not cut off
+
+
+def test_nikto_bulk_file_guesses_go_to_fp_appendix():
+    from vulnscan.scanners.web import parse_nikto
+    vulns = [{"id": "999", "url": f"/172.18.0.6.{i}.tar.lzma",
+              "msg": f"/172.18.0.6.{i}.tar.lzma: Potentially interesting backup/cert file found."}
+             for i in range(70)]
+    out = parse_nikto({"host": "juice-shop", "port": "3000", "vulnerabilities": vulns}, spa=True)
+    assert len(out) == 1                                   # grouped into one
+    assert out[0].status == "likely_false_positive"       # dropped to the appendix, not shown as a finding
+    assert "70 paths" in out[0].title
 
 
 def test_nmap_collapses_version_cves_into_one_unconfirmed():

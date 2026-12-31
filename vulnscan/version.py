@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 
 # date-feature tag; bump on every report-affecting change
-BUILD_TAG = "2027-01-01-openvas-qod-classify+version-rollup-merge+ip-display+severity-sort"
+BUILD_TAG = "2027-01-02-sqlmap-targets-webprobe-confirmed-points"
 
 
 def build_tag() -> str:

@@ -217,6 +217,10 @@ class WebProbeScanner(Scanner):
                 if r is None:
                     continue
                 if 200 <= r.status_code < 300 and AUTH_TOKEN.search(r.text):
+                    # Record the login injection point for sqlmap (benign base body; sqlmap injects email).
+                    ctx.recon.setdefault("sqli_points", []).append(
+                        {"url": url, "param": "email", "method": "POST",
+                         "data": '{"email":"a@a.test","password":"x"}', "content_type": "application/json"})
                     out.append(Finding(
                         title="SQL injection authentication bypass", severity=Severity.critical,
                         confidence=Confidence.high, tool=self.name, rule_id="sqli-auth-bypass", category="web",
@@ -246,6 +250,10 @@ class WebProbeScanner(Scanner):
                     if SQL_ERRORS.search(r.text[:8000]):
                         m = SQL_ERRORS.search(r.text[:8000])
                         sqli_hit.add(key)
+                        # Hand sqlmap the exact injectable point we just confirmed, so it stops relying on
+                        # its own endpoint guessing (which skips these) and tests the proven parameter.
+                        ctx.recon.setdefault("sqli_points", []).append(
+                            {"url": url, "param": param, "method": "GET"})
                         out.append(Finding(
                             title=f"SQL injection in parameter '{param}'", severity=Severity.critical,
                             confidence=Confidence.high, tool=self.name, rule_id="sqli-error", category="web",

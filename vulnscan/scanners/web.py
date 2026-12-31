@@ -629,32 +629,56 @@ class SqlmapScanner(Scanner):
         t_target = max(300, t_full // 2)
         t_broad = max(120, t_full // 4)
 
-        # 1) Targeted runs at the exact parameters other probes point to: a known GET search param and
-        #    the JSON login body. Pinning -p focuses sqlmap on the injectable field instead of crawling.
-        search_ep = self._first_reachable(ctx, ["rest/products/search?q=test", "api/products/search?q=test", "search?q=test"])
-        login_ep = _find_login_endpoint(ctx.base_url)
-        # Many apps (Juice Shop among them) run on SQLite, and sqlmap's automatic DBMS fingerprinting
-        # through a JSON endpoint often fails and makes it give up before confirming anything. Probe the
-        # endpoints once for a DBMS error signature and, when we recognise one, pin --dbms so sqlmap goes
-        # straight to the right payloads instead of mis-fingerprinting and reporting nothing.
-        dbms = self._detect_dbms(ctx, search_ep, login_ep)
+        # 0) BEST source of truth: injection points webprobe already CONFIRMED (its sqli-error GET params
+        #    and sqli-auth-bypass login). Point sqlmap straight at the exact URL+param (and POST body), so
+        #    it never has to discover endpoints — this is what makes it actually fire on apps where its own
+        #    crawl/endpoint-guessing turns up nothing (every earlier run skipped and reported 0).
+        confirmed_pts = ctx.recon.get("sqli_points") or []
+        search_ep = login_ep = None
+        if confirmed_pts:
+            gp = next((p for p in confirmed_pts if p.get("method") == "GET"), None)
+            pp = next((p for p in confirmed_pts if p.get("method") == "POST"), None)
+            dbms = self._detect_dbms(ctx, gp["url"] if gp else None, pp["url"] if pp else None)
+        else:
+            # Fallback when webprobe confirmed nothing: the old endpoint guesses + crawl.
+            search_ep = self._first_reachable(ctx, ["rest/products/search?q=test", "api/products/search?q=test", "search?q=test"])
+            login_ep = _find_login_endpoint(ctx.base_url)
+            dbms = self._detect_dbms(ctx, search_ep, login_ep)
         dbms_args = ["--dbms", dbms] if dbms else []
         if dbms:
             ctx.log(f"sqlmap: backend looks like {dbms} (from a SQL error signature) — pinning --dbms {dbms}")
-        if search_ep:
-            ctx.command(f"sqlmap -u {search_ep} -p q --level 3 --risk 2 --technique BEU"
-                        + (f" --dbms {dbms}" if dbms else ""))
-            self._safe_run(ctx, [exe, "-u", search_ep, "-p", "q", *targeted, *dbms_args], t_target, "search")
+
+        if confirmed_pts:
+            ctx.log(f"sqlmap: targeting {len(confirmed_pts)} injection point(s) confirmed by webprobe")
+            for i, pt in enumerate(confirmed_pts):
+                argv = [exe, "-u", pt["url"]]
+                shown = f"sqlmap -u {pt['url']}"
+                if pt.get("data"):
+                    argv += ["--data", pt["data"]]
+                    shown += f" --data '{pt['data']}'"
+                    if pt.get("content_type"):
+                        argv += ["--headers", f"Content-Type: {pt['content_type']}"]
+                if pt.get("param"):
+                    argv += ["-p", pt["param"]]
+                    shown += f" -p {pt['param']}"
+                ctx.command(shown + " --level 3 --risk 2 --technique BEU" + (f" --dbms {dbms}" if dbms else ""))
+                self._safe_run(ctx, [*argv, *targeted, *dbms_args], t_target, f"confirmed-{i + 1}")
         else:
-            ctx.log("sqlmap: no reachable product-search endpoint found; skipping the -p q targeted run")
-        if login_ep:
-            ctx.command(f"sqlmap -u {login_ep} --data '{{\"email\":...,\"password\":...}}' -p email --level 3 --risk 2"
-                        + (f" --dbms {dbms}" if dbms else ""))
-            self._safe_run(ctx, [exe, "-u", login_ep, "--data", '{"email":"a@a.test","password":"x"}',
-                                 "--headers", "Content-Type: application/json", "-p", "email",
-                                 *targeted, *dbms_args], t_target, "login")
-        else:
-            ctx.log("sqlmap: no reachable login endpoint found; skipping the -p email targeted run")
+            # 1) Targeted runs at guessed endpoints (a known GET search param and the JSON login body).
+            if search_ep:
+                ctx.command(f"sqlmap -u {search_ep} -p q --level 3 --risk 2 --technique BEU"
+                            + (f" --dbms {dbms}" if dbms else ""))
+                self._safe_run(ctx, [exe, "-u", search_ep, "-p", "q", *targeted, *dbms_args], t_target, "search")
+            else:
+                ctx.log("sqlmap: no reachable product-search endpoint found; skipping the -p q targeted run")
+            if login_ep:
+                ctx.command(f"sqlmap -u {login_ep} --data '{{\"email\":...,\"password\":...}}' -p email --level 3 --risk 2"
+                            + (f" --dbms {dbms}" if dbms else ""))
+                self._safe_run(ctx, [exe, "-u", login_ep, "--data", '{"email":"a@a.test","password":"x"}',
+                                     "--headers", "Content-Type: application/json", "-p", "email",
+                                     *targeted, *dbms_args], t_target, "login")
+            else:
+                ctx.log("sqlmap: no reachable login endpoint found; skipping the -p email targeted run")
 
         # 2) Broad pass over everything the crawl discovered, for parameters we didn't anticipate.
         candidates = [u for u in pick_injection_candidates(ctx.crawled_urls, 40 if ctx.profile == "full" else 20)
@@ -663,7 +687,7 @@ class SqlmapScanner(Scanner):
             listfile = ctx.artifact("sqlmap-targets.txt")
             listfile.write_text("\n".join(candidates))
             self._safe_run(ctx, [exe, "-m", str(listfile), *broad], t_broad, "crawl")
-        elif not (search_ep or login_ep):
+        elif not confirmed_pts and not (search_ep or login_ep):
             self._safe_run(ctx, [exe, "-u", ctx.base_url, "--crawl", "2", "--forms", *broad], t_broad, "crawl")
         return parse_sqlmap_csv(results.read_text()) if results.exists() else []
 

@@ -488,6 +488,43 @@ def test_prioritise_sorts_by_severity_then_confirmed():
     assert order == ["conf crit", "unconf crit", "conf high"]  # severity first, confirmed before unconfirmed
 
 
+def test_sqlmap_targets_webprobe_confirmed_points(monkeypatch, tmp_path):
+    from vulnscan.scanners import web as webmod
+    monkeypatch.setattr(webmod, "require", lambda *_a, **_k: "sqlmap")
+    monkeypatch.setattr(webmod, "ensure_in_scope", lambda *_a, **_k: None)
+
+    class Ctx:
+        base_url = "http://juice-shop:3000"
+        host = "juice-shop"
+        profile = "standard"
+        crawled_urls = []
+        recon = {"sqli_points": [
+            {"url": "http://juice-shop:3000/rest/products/search?q=test", "param": "q", "method": "GET"},
+            {"url": "http://juice-shop:3000/rest/user/login", "param": "email", "method": "POST",
+             "data": '{"email":"a@a.test","password":"x"}', "content_type": "application/json"},
+        ]}
+        class request:  # noqa: N801
+            auth_headers = {}
+        settings = type("S", (), {"tool_timeout": 600})()
+        def artifact(self, n): return tmp_path / n
+        def log(self, *_a, **_k): pass
+        def command(self, *_a, **_k): pass
+
+    runs = []
+    sc = webmod.SqlmapScanner()
+    monkeypatch.setattr(sc, "_detect_dbms", lambda *_a, **_k: "sqlite")
+    monkeypatch.setattr(sc, "_safe_run", lambda ctx, argv, t, label: runs.append((label, argv)))
+    sc.run(Ctx())
+
+    labels = [lbl for lbl, _ in runs]
+    assert "confirmed-1" in labels and "confirmed-2" in labels   # both confirmed points were targeted
+    get_argv = next(a for lbl, a in runs if lbl == "confirmed-1")
+    assert "-u" in get_argv and "http://juice-shop:3000/rest/products/search?q=test" in get_argv
+    assert get_argv[get_argv.index("-p") + 1] == "q"
+    post_argv = next(a for lbl, a in runs if lbl == "confirmed-2")
+    assert "--data" in post_argv and "--dbms" in post_argv       # POST body + pinned dbms forwarded
+
+
 def test_nmap_collapses_version_cves_into_one_unconfirmed():
     from vulnscan.scanners.network import parse_nmap_xml
     out = ("CVE-2021-1234\t9.8\nCVE-2021-5678\t7.5\nCVE-2021-9012\t5.0")

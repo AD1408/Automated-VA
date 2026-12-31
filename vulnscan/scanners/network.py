@@ -228,7 +228,23 @@ class OpenVASScanner(Scanner):
                     f"({e})") from e
             name = f"vulnscan-{ctx.scan_id}"
             scan_host = _openvas_target_host(ctx.host, ctx.log)
-            target_id = gmp.create_target(name=name, hosts=[scan_host], port_list_id=ALL_IANA_TCP).get("id")
+            target_kw = {"name": name, "hosts": [scan_host], "port_list_id": ALL_IANA_TCP}
+            # For the resolved docker targets (DVWA) force "consider alive": a container often doesn't
+            # answer OpenVAS's default ping (ICMP/ARP), which otherwise makes the scanner declare the host
+            # dead and skip it ("target reached: no") even once it's on the right network. Other targets
+            # keep the default alive test, so nothing changes for real websites.
+            if scan_host != ctx.host:
+                try:
+                    from gvm.protocols.gmp.requests import AliveTest  # modern python-gvm
+                except ImportError:  # pragma: no cover
+                    try:
+                        from gvm.protocols.gmp import AliveTest  # type: ignore
+                    except ImportError:
+                        AliveTest = None  # type: ignore
+                if AliveTest is not None:
+                    target_kw["alive_test"] = AliveTest.CONSIDER_ALIVE
+                    ctx.log("openvas: using alive-test 'consider alive' for the resolved docker target")
+            target_id = gmp.create_target(**target_kw).get("id")
             task_id = gmp.create_task(name=name, config_id=FULL_AND_FAST, target_id=target_id,
                                       scanner_id=OPENVAS_SCANNER).get("id")
             report_id = gmp.start_task(task_id).xpath("report_id/text()")[0]

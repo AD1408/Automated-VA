@@ -158,29 +158,94 @@ def _tag(tags: str, key: str) -> str:
     return ""
 
 
+# QoD (Quality of Detection) type -> did OpenVAS actually TEST the vuln, or just read a version banner?
+# Banner/version checks are the same unreliable "installed vs fixed version" comparison nmap makes, so a
+# Debian/Ubuntu backport can have patched the CVE without changing the banner. Only the active/exploit
+# checks (QoD 95-99) actually prove the vulnerability. Classify by type, not just severity.
+_OPENVAS_CONFIRMED_QOD = {"remote_vul", "remote_active", "remote_app", "exploit"}
+_OPENVAS_BANNER_QOD = {"remote_banner", "remote_banner_unreliable", "remote_probe", "executable_version"}
+
+
+def _openvas_fixed_version(text: str) -> str:
+    m = re.search(r"[Ff]ixed\s+version:?\s*([0-9][^\s|,);]*)", text or "")
+    return m.group(1) if m else ""
+
+
 def parse_openvas_results(results) -> list[Finding]:
-    """`results` is an iterable of lxml/ElementTree <result> elements."""
+    """`results` is an iterable of lxml/ElementTree <result> elements. Results are split by QoD: version
+    /banner checks fold into one unconfirmed 'outdated software' rollup per host (one evidence line per
+    NVT), while active/exploit checks (QoD>=95) become confirmed findings. OS end-of-life is kept as its
+    own finding; ICMP/TCP timestamp disclosure is demoted to INFO (noise on a container)."""
     out = []
+    banner_by_host: dict[str, Finding] = {}
     for r in results:
         sev = float(r.findtext("severity") or 0)
         if sev <= 0:
             continue
         nvt = r.find("nvt")
+        name = r.findtext("name") or "OpenVAS finding"
         tags = nvt.findtext("tags") if nvt is not None else ""
         cves = [ref.get("id") for ref in (nvt.findall("refs/ref") if nvt is not None else []) if ref.get("type") == "cve"]
         urls = [ref.get("id") for ref in (nvt.findall("refs/ref") if nvt is not None else []) if ref.get("type") == "url"]
         port_s = r.findtext("port") or ""
         pm = re.match(r"(\d+)/", port_s)
+        port = int(pm.group(1)) if pm else None
         host_el = r.find("host")
         host = (host_el.text or "").strip() if host_el is not None else None
+        qod_type = (r.findtext("qod/type") or "").strip()
+        try:
+            qod_val = int(r.findtext("qod/value") or 0)
+        except ValueError:
+            qod_val = 0
+        evidence = (r.findtext("description") or "").strip()
+        description = "\n".join(x for x in (_tag(tags, "summary"), _tag(tags, "insight"), _tag(tags, "impact")) if x)
+        remediation = (nvt.findtext("solution") if nvt is not None else "") or _tag(tags, "solution")
+        low = name.lower()
+
+        is_eol = "end of life" in low or "end-of-life" in low or bool(re.search(r"\beol\b", low))
+        is_timestamp = "timestamp" in low and ("icmp" in low or "tcp" in low)
+        confirmed = (qod_type in _OPENVAS_CONFIRMED_QOD or qod_val >= 95)
+        banner = (not confirmed) and (qod_type in _OPENVAS_BANNER_QOD or (0 < qod_val <= 80))
+
+        # Version/banner check -> fold into ONE unconfirmed "outdated software" rollup for this host.
+        if banner and not is_eol and not is_timestamp:
+            roll = banner_by_host.get(host or "")
+            if roll is None:
+                roll = Finding(
+                    title=f"Outdated software on {host} (OpenVAS version checks, unconfirmed)",
+                    severity=Severity.parse(sev), confidence=Confidence.low, tool="openvas",
+                    rule_id=f"outdated-service-openvas-{host}", category="network",
+                    description=("OpenVAS flagged these by comparing the service's banner version against its "
+                                 "'fixed in' version — the same check nmap makes, not an exploit test. A "
+                                 "Debian/Ubuntu backport can patch the CVE without changing the banner, so "
+                                 "these are unconfirmed. A credentialed (SSH) scan reading installed package "
+                                 "versions is needed to confirm them."),
+                    evidence="", unconfirmed=True, cve_cvss={}, cvss=sev,
+                    location=Location(host=host, port=port),
+                )
+                banner_by_host[host or ""] = roll
+                out.append(roll)
+            fx = _openvas_fixed_version(evidence + " " + description)
+            roll.evidence = (roll.evidence.rstrip() + "\n" if roll.evidence else "") + \
+                f"• {name}" + (f" — fixed in {fx}" if fx else "")
+            for c in cves:
+                roll.cve_cvss.setdefault(c, sev)
+            roll.cve = list(dict.fromkeys((roll.cve or []) + cves))[:60]
+            if sev > roll.cvss:
+                roll.cvss = sev
+                roll.severity = Severity.parse(sev)
+            continue
+
         out.append(Finding(
-            title=r.findtext("name") or "OpenVAS finding", severity=Severity.parse(sev), confidence=Confidence.high,
+            title=name,
+            severity=Severity.info if is_timestamp else Severity.parse(sev),
+            confidence=Confidence.high if confirmed else Confidence.medium,
             tool="openvas", rule_id=nvt.get("oid") if nvt is not None else "", category="network",
-            description="\n".join(x for x in (_tag(tags, "summary"), _tag(tags, "insight"), _tag(tags, "impact")) if x),
-            evidence=(r.findtext("description") or "").strip(),
-            remediation=(nvt.findtext("solution") if nvt is not None else "") or _tag(tags, "solution"),
+            description=description, evidence=evidence, remediation=remediation,
             references=urls[:5], cve=cves[:20], cvss=sev,
-            location=Location(host=host, port=int(pm.group(1)) if pm else None),
+            unconfirmed=not confirmed and not is_eol and not is_timestamp,
+            verified_by_tool=confirmed,
+            location=Location(host=host, port=port),
         ))
     return out
 
@@ -293,20 +358,22 @@ class OpenVASScanner(Scanner):
             except Exception:  # noqa: BLE001 - diagnostics must never fail the scan
                 feed_state = "?"
             reached = str(hosts_alive) not in ("0", "?")
-            # Show the address actually handed to the scanner (ctx.host, or the IP we resolved it to) so a
-            # stale worker image — one built before host resolution — is obvious: it will show no "->IP".
-            tgt = f"{ctx.host}" + (f"->{scan_host}" if scan_host != ctx.host else " (not resolved to IP)")
+            # Keep the notes column short and user-facing; the build tag / resolved IP go to the log only,
+            # where they're still available for diagnosing a stale image without cluttering the report.
             from ..version import build_tag
-            note = (f"build {build_tag()}; feed: {feed_state}, target: {tgt}, "
-                    f"reached: {'yes' if reached else 'no'}, raw results: {len(results)}")
+            tgt = f"{ctx.host}" + (f"->{scan_host}" if scan_host != ctx.host else " (not resolved to IP)")
+            note = f"reached: {'yes' if reached else 'no'}, raw results: {len(results)}"
             ctx.notes["openvas"] = note
-            ctx.log(f"openvas: {note}")
+            ctx.log(f"openvas: build {build_tag()}; feed: {feed_state}, target: {tgt}, {note}")
+            # Remember the IP we scanned so the report can map it back to the target name for display.
+            if scan_host != ctx.host and _is_ip(scan_host):
+                ctx.recon.setdefault("ip_display_map", {})[scan_host] = ctx.host
             # A scan that never reached the target, or ran with no feed, has NOT cleared the host — it is
             # incomplete, not 'ok with 0 findings'. Fail it so the report's incomplete banner appears.
             if not results and (not reached or feed_state in ("?", "syncing (not ready)") or str(feed_state).startswith("syncing")):
                 raise RuntimeError(
-                    f"OpenVAS did not assess the target ({note}). The Greenbone scanner (separate container "
-                    f"network) could not reach {scan_host!r}, or its feed is not synced. Put the scanner on "
-                    "VulnScan's network — re-run 'bash scripts/openvas.sh up' (it now auto-connects the "
-                    "scanner to the 'vulnscan' network) — and confirm Feed Status is current.")
+                    f"OpenVAS did not assess the target (feed: {feed_state}, target: {tgt}, {note}). The "
+                    f"Greenbone scanner (separate container network) could not reach {scan_host!r}, or its "
+                    "feed is not synced. Put the scanner on VulnScan's network — re-run "
+                    "'bash scripts/openvas.sh up' — and confirm Feed Status is current.")
             return parse_openvas_results(results)

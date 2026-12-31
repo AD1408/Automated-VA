@@ -366,6 +366,18 @@ def run_scan(scan_id: str, req: ScanRequest, settings: Settings | None = None, s
         heuristic_triage(findings, progress.log)  # deterministic FP cut, works with no LLM
         llm_triage(findings, settings, ctx.source_dir, progress.log)
         score_accuracy(findings)
+        # Map any scan IP back to the target name for display (OpenVAS scans by IP; everything else shows
+        # the hostname), so a finding's location reads 'dvwa', not '172.18.0.8'.
+        _ipmap = ctx.recon.get("ip_display_map") or {}
+        if _ipmap:
+            for f in findings:
+                if f.location.host in _ipmap:
+                    f.location.host = _ipmap[f.location.host]
+                for ip, name in _ipmap.items():
+                    if f.location.url and ip in f.location.url:
+                        f.location.url = f.location.url.replace(ip, name)
+                    if f.evidence and ip in f.evidence:
+                        f.evidence = f.evidence.replace(ip, name)
         from .frameworks import tag_findings_with_frameworks
         tag_findings_with_frameworks(findings)
         findings = prioritise(findings)

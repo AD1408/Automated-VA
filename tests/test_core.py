@@ -445,6 +445,49 @@ def test_nikto_bulk_file_guesses_go_to_fp_appendix():
     assert "70 paths" in out[0].title
 
 
+def _ov_result(name, sev, qod_type, qod_val, cve="", desc="", oid="1.2.3", host="172.18.0.8"):
+    refs = f'<refs><ref type="cve" id="{cve}"/></refs>' if cve else "<refs/>"
+    return (f'<result><name>{name}</name><severity>{sev}</severity>'
+            f'<qod><value>{qod_val}</value><type>{qod_type}</type></qod>'
+            f'<nvt oid="{oid}">{refs}<tags>summary=x</tags><solution>fix</solution></nvt>'
+            f'<port>80/tcp</port><host>{host}</host><description>{desc}</description></result>')
+
+
+def test_openvas_qod_classification():
+    import xml.etree.ElementTree as ET
+    from vulnscan.scanners.network import parse_openvas_results
+    xml = "<report>" + "".join([
+        _ov_result("Apache HTTP Server &lt; 2.4.49", "7.5", "remote_banner", 80, cve="CVE-2021-1", desc="Installed version: 2.4.25 Fixed version: 2.4.49"),
+        _ov_result("Apache mod_auth 2.4.x", "9.8", "remote_banner_unreliable", 30, cve="CVE-2021-2", desc="Fixed version: 2.4.52"),
+        _ov_result("Apache RCE actively tested", "9.8", "remote_vul", 99, cve="CVE-2021-3"),
+        _ov_result("Debian GNU/Linux 9 End Of Life", "10.0", "remote_banner", 80),
+        _ov_result("TCP timestamps", "2.6", "remote_banner", 80),
+    ]) + "</report>"
+    results = ET.fromstring(xml).findall("result")
+    out = parse_openvas_results(results)
+    banner = [f for f in out if (f.rule_id or "").startswith("outdated-service-openvas")]
+    assert len(banner) == 1 and banner[0].unconfirmed is True       # two banner checks folded into one
+    assert banner[0].evidence.count("•") == 2                        # one line per NVT
+    assert "CVE-2021-1" in banner[0].cve and "CVE-2021-2" in banner[0].cve
+    confirmed = [f for f in out if "actively tested" in f.title]
+    assert len(confirmed) == 1 and confirmed[0].unconfirmed is False and confirmed[0].verified_by_tool is True
+    eol = [f for f in out if "End Of Life" in f.title]
+    assert len(eol) == 1 and eol[0].unconfirmed is False            # EOL kept as its own real finding
+    ts = [f for f in out if "timestamp" in f.title.lower()]
+    assert len(ts) == 1 and ts[0].severity == Severity.info         # timestamp demoted to INFO
+
+
+def test_prioritise_sorts_by_severity_then_confirmed():
+    from vulnscan.correlate import prioritise
+    fs = [
+        Finding(title="unconf crit", tool="openvas", severity=Severity.critical, unconfirmed=True),
+        Finding(title="conf high", tool="zap", severity=Severity.high),
+        Finding(title="conf crit", tool="zap", severity=Severity.critical),
+    ]
+    order = [f.title for f in prioritise(fs)]
+    assert order == ["conf crit", "unconf crit", "conf high"]  # severity first, confirmed before unconfirmed
+
+
 def test_nmap_collapses_version_cves_into_one_unconfirmed():
     from vulnscan.scanners.network import parse_nmap_xml
     out = ("CVE-2021-1234\t9.8\nCVE-2021-5678\t7.5\nCVE-2021-9012\t5.0")

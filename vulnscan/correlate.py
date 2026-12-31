@@ -52,15 +52,23 @@ def _finalise_directory_listings(findings: list[Finding]) -> None:
 
 def _note_path(cur: Finding, f: Finding) -> None:
     """Record a directory-listing path on the collapsed finding so one 'Directory listing' finding
-    lists every affected directory (/config/, /docs/, /dvwa/, …) instead of splitting per path."""
+    lists every affected directory (/config/, /docs/, /dvwa/, …) instead of splitting per path. A tool
+    like nikto reports several paths in ONE finding (its main URL plus more in the evidence), so collect
+    the path from the location AND every URL mentioned in the evidence."""
     from urllib.parse import urlsplit as _us
-    path = _us(f.location.url).path if f.location.url else (f.location.file or "")
-    if not path:
-        return
-    line = f"• directory listing at {path}"
-    if line in (cur.evidence or ""):
-        return
-    cur.evidence = (cur.evidence.rstrip() + "\n" + line) if cur.evidence else line
+    paths = []
+    if f.location.url:
+        paths.append(_us(f.location.url).path)
+    elif f.location.file:
+        paths.append(f.location.file)
+    for u in re.findall(r"https?://[^\s,)]+", f.evidence or ""):
+        paths.append(_us(u).path)
+    for path in paths:
+        if not path:
+            continue
+        line = f"• directory listing at {path}"
+        if line not in (cur.evidence or ""):
+            cur.evidence = (cur.evidence.rstrip() + "\n" + line) if cur.evidence else line
 
 
 def _merge_evidence(cur: Finding, f: Finding) -> None:
@@ -239,6 +247,32 @@ _OUTDATED_RX = re.compile(r"appears?\s+to\s+be\s+outdated|out[\s-]?of[\s-]?date|
 _SERVER_RX = re.compile(r"apache|nginx|openssl|\bphp\b|\biis\b|httpd|\bserver\b", re.I)
 
 
+def _merge_version_rollups(findings: list[Finding]) -> list[Finding]:
+    """nmap and OpenVAS each produce an unconfirmed 'outdated-service…' version rollup for the same host.
+    Collapse them into ONE per host (prefer nmap's as the headline), accumulating every NVT line, CVE and
+    source — so the report has a single 'Outdated Apache 2.4.25' rollup instead of two thin copies."""
+    groups: dict[str, list[Finding]] = {}
+    for f in findings:
+        if f.unconfirmed and (f.rule_id or "").startswith("outdated-service"):
+            groups.setdefault(_host_of(f), []).append(f)
+    drop: set[int] = set()
+    for host, rolls in groups.items():
+        if len(rolls) < 2:
+            continue
+        rolls.sort(key=lambda f: 0 if "openvas" not in (f.rule_id or "") else 1)  # nmap first = headline
+        head = rolls[0]
+        for f in rolls[1:]:
+            _merge_evidence(head, f)
+            head.cve = list(dict.fromkeys((head.cve or []) + (f.cve or [])))[:80]
+            for c, s in (f.cve_cvss or {}).items():
+                head.cve_cvss.setdefault(c, s)
+            head.sources = list(dict.fromkeys((head.sources or [head.tool]) + (f.sources or [f.tool])))
+            if (f.cvss or 0) > (head.cvss or 0):
+                head.cvss = f.cvss
+            drop.add(id(f))
+    return [f for f in findings if id(f) not in drop]
+
+
 def _fold_outdated_server(findings: list[Finding]) -> list[Finding]:
     """A tool's free-text '<server> appears to be outdated' note (nikto) is the SAME issue as the nmap
     version-CVE rollup for that host — fold it in so it isn't a second, thinner copy. A JS/dependency
@@ -310,6 +344,8 @@ def merge(findings: list[Finding]) -> list[Finding]:
         merged.append(f)
     # Fold co-located private-IP / info-disclosure findings into the real exposure at that URL
     merged = _subsume_disclosures(merged)
+    # Collapse nmap's and OpenVAS's per-host version rollups into one before folding nikto's note in
+    merged = _merge_version_rollups(merged)
     # Fold "<server> appears to be outdated" notes into the nmap version-CVE rollup for that host
     merged = _fold_outdated_server(merged)
     _finalise_directory_listings(merged)
@@ -545,7 +581,15 @@ def risk_score(f: Finding) -> float:
 
 
 def prioritise(findings: list[Finding]) -> list[Finding]:
-    return sorted(findings, key=lambda f: -risk_score(f))
+    """Sort strictly by severity first (all criticals, then highs, …), then confirmed before unconfirmed
+    within a severity, then by the finer risk score. Likely-false-positives sink to the bottom. This keeps
+    a high from ever sitting among the criticals, and keeps the unconfirmed version rollup out of the
+    middle of the confirmed findings of the same severity."""
+    def key(f: Finding):
+        not_fp = 0 if f.status == "likely_false_positive" else 1
+        confirmed = 0 if f.unconfirmed else 1
+        return (not_fp, f.severity.rank, confirmed, risk_score(f))
+    return sorted(findings, key=key, reverse=True)
 
 
 import re as _re

@@ -15,7 +15,36 @@ PROJECT=greenbone-community-edition
 COMPOSE_URL=https://greenbone.github.io/docs/latest/_static/docker-compose.yml
 ENV=.env
 
+SCAN_NET=vulnscan        # VulnScan's docker network (docker-compose.yml: name: vulnscan)
+SCANNER_SVC=ospd-openvas  # the Greenbone scanner container that actually probes the target
+
 gb() { docker compose -p "$PROJECT" -f "$DIR/docker-compose.yml" "$@"; }
+
+# Put the Greenbone scanner on VulnScan's network so it can route to the scan targets (dvwa, …).
+# Without this the scanner lives in its own network, can't reach the targets, and every OpenVAS run
+# reports "target reached: no". Idempotent; safe to run on every 'up'. Does not touch scan logic.
+attach_scanner_network() {
+  if ! docker network inspect "$SCAN_NET" >/dev/null 2>&1; then
+    echo "  ⚠ docker network '$SCAN_NET' not found yet — start VulnScan first (bash scripts/up.sh)," >&2
+    echo "    then re-run 'bash scripts/openvas.sh up' to connect the scanner." >&2
+    return 0
+  fi
+  local cid
+  cid=$(gb ps -q "$SCANNER_SVC" 2>/dev/null | head -1)
+  [ -z "$cid" ] && cid=$(docker ps --filter "name=ospd" --format '{{.ID}}' | head -1)
+  if [ -z "$cid" ]; then
+    echo "  ⚠ could not find the '$SCANNER_SVC' container — skipping the network attach." >&2
+    return 0
+  fi
+  if docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$cid" 2>/dev/null | grep -qw "$SCAN_NET"; then
+    echo "  ✔ Greenbone scanner is already on the '$SCAN_NET' network"
+  elif docker network connect "$SCAN_NET" "$cid" 2>/dev/null; then
+    echo "  ✔ connected the Greenbone scanner to the '$SCAN_NET' network — targets are now reachable"
+  else
+    echo "  ⚠ could not auto-connect the scanner; do it manually:" >&2
+    echo "    docker network connect $SCAN_NET $cid" >&2
+  fi
+}
 
 # Read GVM_PASSWORD from .env as a literal value, stripping CR (Windows CRLF), surrounding
 # quotes and whitespace — the exact corruption that makes a hand-set password never match.
@@ -83,6 +112,9 @@ case "${1:-}" in
     gb up -d
     apply_pw
     echo ""
+    echo "  Connecting the Greenbone scanner to VulnScan's network…"
+    attach_scanner_network
+    echo ""
     echo "  Now (re)start VulnScan with OpenVAS attached so the worker picks up the password:"
     echo "    docker compose -f docker-compose.yml -f docker-compose.openvas.yml up -d --force-recreate worker"
     echo "  (or just: bash scripts/up.sh   /   .\\scripts\\up.ps1)"
@@ -104,6 +136,12 @@ case "${1:-}" in
       echo "✔ worker can see the gvmd socket"
     else
       echo "✘ worker cannot see /run/gvmd/gvmd.sock — bring the stack up with the openvas override (bash scripts/up.sh)"
+    fi
+    scid=$(gb ps -q "$SCANNER_SVC" 2>/dev/null | head -1); [ -z "$scid" ] && scid=$(docker ps --filter "name=ospd" --format '{{.ID}}' | head -1)
+    if [ -n "$scid" ] && docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$scid" 2>/dev/null | grep -qw "$SCAN_NET"; then
+      echo "✔ Greenbone scanner is on the '$SCAN_NET' network (can reach scan targets)"
+    else
+      echo "✘ Greenbone scanner is NOT on the '$SCAN_NET' network — run: bash scripts/openvas.sh up  (auto-connects it)"
     fi
     echo ""
     echo "If all ✔ and auth still fails, run: bash scripts/openvas.sh reset-password"

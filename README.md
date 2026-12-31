@@ -113,18 +113,16 @@ curl -s -X POST http://localhost:8000/api/scans -H "Content-Type: application/js
     Use a **letters-and-digits-only** password (`$ @ !` get mangled across `.env`/compose/shell).
   * `bash scripts/openvas.sh doctor` checks the stack, the socket mount and the password end to end.
   * OpenVAS is heavy (~4–8 GB) — give Docker Desktop **≥12 GB RAM**, or other containers (ZAP) may
-    be killed mid-scan. OpenVAS runs in its own Docker network, so the Greenbone scanner can't reach
-    VulnScan's internal containers by name (e.g. `dvwa`, `juice-shop:3000`) — that is why its report
-    note reads `target reached: no` and the run is marked incomplete. Fix it by either: (a) attaching
-    the Greenbone scanner container to VulnScan's network
-    (`docker network connect automated-va_default ospd-openvas`), or (b) scanning a reachable IP /
-    `host.docker.internal` instead of the service name. Feed must also be synced (Administration →
-    Feed Status in the Greenbone UI) before any checks run.
-  * For the bundled **DVWA** target specifically, the worker now resolves the `dvwa` service name to its
-    container IP and hands OpenVAS the address (the scanner can't resolve docker service names across
-    networks). Other targets are unchanged. To extend this to more service names, set
-    `OPENVAS_RESOLVE_HOSTS=dvwa,other-svc` in `.env`. You still need the two containers on routable
-    networks (the `docker network connect` above).
+    be killed mid-scan. OpenVAS runs in its own Docker network, so by default the Greenbone scanner can't
+    reach VulnScan's internal containers (e.g. `dvwa`, `juice-shop`) and every run reports
+    `target reached: no`. **This is now handled automatically:** `bash scripts/openvas.sh up` connects
+    the Greenbone scanner to VulnScan's `vulnscan` network, and for the bundled **DVWA** target the
+    worker resolves the `dvwa` service name to its container IP and hands OpenVAS the address (the scanner
+    can't resolve docker service names). Other targets are unchanged; extend the resolve list with
+    `OPENVAS_RESOLVE_HOSTS=dvwa,other-svc` in `.env` if needed. `bash scripts/openvas.sh doctor` now
+    reports whether the scanner is on the `vulnscan` network. If you ever need to connect it by hand:
+    `docker network connect vulnscan <ospd-openvas-container>`. The feed must also be synced
+    (Administration → Feed Status in the Greenbone UI) before any checks run.
 * **garak / Prowler**: set `INSTALL_GARAK=true` / `INSTALL_PROWLER=true` in `.env`, then `docker compose build`.
 * **Better or lighter LLM**: change `LLM_PROVIDER` / `LLM_MODEL` in `.env` (see comments there).
 * **Full CWE knowledge base**: `docker exec vulnscan-api python scripts/build_kb.py`.

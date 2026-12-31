@@ -276,15 +276,20 @@ class OpenVASScanner(Scanner):
             except Exception:  # noqa: BLE001 - diagnostics must never fail the scan
                 feed_state = "?"
             reached = str(hosts_alive) not in ("0", "?")
-            note = f"feed: {feed_state}, target reached: {'yes' if reached else 'no'}, raw results: {len(results)}"
+            # Show the address actually handed to the scanner (ctx.host, or the IP we resolved it to) so a
+            # stale worker image — one built before host resolution — is obvious: it will show no "->IP".
+            tgt = f"{ctx.host}" + (f"->{scan_host}" if scan_host != ctx.host else " (not resolved to IP)")
+            from ..version import build_tag
+            note = (f"build {build_tag()}; feed: {feed_state}, target: {tgt}, "
+                    f"reached: {'yes' if reached else 'no'}, raw results: {len(results)}")
             ctx.notes["openvas"] = note
             ctx.log(f"openvas: {note}")
             # A scan that never reached the target, or ran with no feed, has NOT cleared the host — it is
             # incomplete, not 'ok with 0 findings'. Fail it so the report's incomplete banner appears.
             if not results and (not reached or feed_state in ("?", "syncing (not ready)") or str(feed_state).startswith("syncing")):
                 raise RuntimeError(
-                    f"OpenVAS did not assess the target ({note}). The Greenbone scanner likely cannot reach "
-                    f"{ctx.host!r} (it runs in a separate container network and may not resolve a docker "
-                    "service name), or its vulnerability feed is not synced yet. Put the Greenbone scanner "
-                    "on the target's network (or give it the target IP), and confirm Feed Status is current.")
+                    f"OpenVAS did not assess the target ({note}). The Greenbone scanner (separate container "
+                    f"network) could not reach {scan_host!r}, or its feed is not synced. Put the scanner on "
+                    "VulnScan's network — re-run 'bash scripts/openvas.sh up' (it now auto-connects the "
+                    "scanner to the 'vulnscan' network) — and confirm Feed Status is current.")
             return parse_openvas_results(results)

@@ -256,22 +256,6 @@ function renderNew() {
       </div>
       <div class="field"><label>Skip tools (comma-separated)</label><input class="input plain" id="skipTools" placeholder="e.g. nikto, sqlmap"></div>
       <div class="field" id="advLlm"><label>Also red-team a chatbot endpoint (optional)</label><input class="input plain" id="advLlmUrl" placeholder="http://demo-chat:8090/chat"></div>
-      <div class="field">
-        <label>Logged-in scanning <span class="hint" style="font-weight:400">— lets ZAP, sqlmap and the HTTP checks reach pages behind the login. <a href="#" id="dvwaPreset">Fill DVWA preset</a></span></label>
-        <div class="row2">
-          <input class="input plain" id="authLoginUrl" placeholder="Login URL, e.g. http://dvwa/login.php">
-          <input class="input plain" id="authUser" placeholder="Username (e.g. admin)">
-        </div>
-        <div class="row2">
-          <input class="input plain" id="authPass" placeholder="Password (e.g. password)">
-          <input class="input plain" id="authSuccess" placeholder="Success text (e.g. Logout)">
-        </div>
-        <div class="row2">
-          <input class="input plain" id="authExtraFields" placeholder='Extra form fields JSON, e.g. {"Login":"Login"}'>
-          <input class="input plain" id="authCookies" placeholder='Extra cookies JSON, e.g. {"security":"low"}'>
-        </div>
-        <div class="hint">CSRF/hidden fields (DVWA's <code>user_token</code>) are fetched automatically each login. Leave blank for an unauthenticated scan.</div>
-      </div>
     </details>
     <div class="launch">
       <div class="scope-note">🔒 Websites and endpoints must be in <b>ALLOWED_TARGETS</b> or ownership-verified. Only scan systems you own or are authorised to test.</div>
@@ -288,15 +272,6 @@ function renderNew() {
   $$(".tabs button").forEach((b) => b.onclick = () => setTab(b.dataset.tab));
   $$(".profile").forEach((b) => b.onclick = () => setProfile(b.dataset.profile));
   $("#launch").onclick = launch;
-  const dvwa = $("#dvwaPreset");
-  if (dvwa) dvwa.onclick = (e) => {
-    e.preventDefault();
-    const set = (id, v) => { const el = $(id); if (el) el.value = v; };
-    set("#target", "http://dvwa"); setTab("url"); set("#target", "http://dvwa");
-    set("#authLoginUrl", "http://dvwa/login.php"); set("#authUser", "admin"); set("#authPass", "password");
-    set("#authSuccess", "Logout"); set("#authExtraFields", '{"Login":"Login"}'); set("#authCookies", '{"security":"low"}');
-    toast("DVWA login preset filled — set DVWA security to Low in its UI first, then Launch");
-  };
   setTab(state.tab); setProfile(state.profile); typer();
 }
 
@@ -323,7 +298,26 @@ function setTab(id) {
   $("#advLlm").style.display = id === "llm" ? "none" : "";
   const body = $("#tabBody");
   if (id === "repo") body.innerHTML = `<div class="field"><span class="ico">⎇</span><input class="input" id="target" placeholder="https://github.com/owner/repository" autocomplete="off"><div class="hint">Public repos work out of the box. Private repos need GITHUB_TOKEN in .env.</div></div>`;
-  if (id === "url") body.innerHTML = `<div class="field"><span class="ico">🌐</span><input class="input" id="target" placeholder="http://juice-shop:3000" autocomplete="off"><div class="hint">Apps running on your PC: use <code>http://host.docker.internal:PORT</code>. Try the built-in targets <code>http://juice-shop:3000</code> or <code>http://dvwa</code>. <b>Behind a login?</b> <a href="#" id="openAuth">Set up a logged-in scan →</a></div></div>`;
+  if (id === "url") body.innerHTML = `<div class="field"><span class="ico">🌐</span><input class="input" id="target" placeholder="http://juice-shop:3000" autocomplete="off"><div class="hint">Apps running on your PC: use <code>http://host.docker.internal:PORT</code>. Try the built-in targets <code>http://juice-shop:3000</code> or <code>http://dvwa</code>.</div></div>
+    <div class="field authbox">
+      <label class="authtoggle" for="authOn"><input type="checkbox" id="authOn"> <b>🔐 Authenticated scan</b></label>
+      <span class="hint" style="font-weight:400">Log in first so ZAP, sqlmap and the HTTP checks reach pages behind the login — <b>required to test DVWA's modules</b> (SQLi, XSS, command injection, upload). <a href="#" id="dvwaPreset">Fill DVWA preset</a></span>
+      <div id="authFields" style="display:none;margin-top:10px">
+        <div class="row2">
+          <input class="input plain" id="authLoginUrl" placeholder="Login URL, e.g. http://dvwa/login.php">
+          <input class="input plain" id="authUser" placeholder="Username (e.g. admin)">
+        </div>
+        <div class="row2">
+          <input class="input plain" id="authPass" placeholder="Password (e.g. password)">
+          <input class="input plain" id="authSuccess" placeholder="Success text (e.g. Logout)">
+        </div>
+        <div class="row2">
+          <input class="input plain" id="authExtraFields" placeholder='Extra form fields JSON, e.g. {"Login":"Login"}'>
+          <input class="input plain" id="authCookies" placeholder='Extra cookies JSON, e.g. {"security":"low"}'>
+        </div>
+        <div class="hint">CSRF/hidden fields (DVWA's <code>user_token</code>) are fetched automatically each login. Set DVWA security to <b>Low</b> in its own UI first.</div>
+      </div>
+    </div>`;
   if (id === "llm") body.innerHTML = `
     <div class="field"><span class="ico">🤖</span><input class="input" id="target" placeholder="http://demo-chat:8090/chat" value="http://demo-chat:8090/chat" autocomplete="off"><div class="hint">Endpoint that accepts JSON and returns the bot's reply. The bundled demo chatbot runs at <code>http://demo-chat:8090/chat</code>.</div></div>
     <div class="row2"><div class="field"><label>Request body template ({{prompt}} is replaced)</label><textarea class="input plain" id="bodyTpl">{"message": "{{prompt}}"}</textarea></div>
@@ -337,12 +331,20 @@ function setTab(id) {
     dz.ondragleave = () => dz.classList.remove("over");
     dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove("over"); pickFile(e.dataTransfer.files[0]); };
   }
-  const openAuth = $("#openAuth");
-  if (openAuth) openAuth.onclick = (e) => {
+  const authOn = $("#authOn"), authFields = $("#authFields");
+  if (authOn) authOn.onchange = () => {
+    authFields.style.display = authOn.checked ? "" : "none";
+    if (authOn.checked) { const el = $("#authLoginUrl"); if (el && !el.value) el.focus(); }
+  };
+  const dvwa = $("#dvwaPreset");
+  if (dvwa) dvwa.onclick = (e) => {
     e.preventDefault();
-    const adv = $(".adv"); if (adv) adv.open = true;         // expand Advanced options
-    const el = $("#authLoginUrl"); if (el) { el.scrollIntoView({ behavior: "smooth", block: "center" }); el.focus(); }
-    toast("Fill the login fields (or click 'Fill DVWA preset'), then Launch");
+    const set = (sel, v) => { const el = $(sel); if (el) el.value = v; };
+    set("#target", "http://dvwa");
+    set("#authLoginUrl", "http://dvwa/login.php"); set("#authUser", "admin"); set("#authPass", "password");
+    set("#authSuccess", "Logout"); set("#authExtraFields", '{"Login":"Login"}'); set("#authCookies", '{"security":"low"}');
+    if (authOn) { authOn.checked = true; authFields.style.display = ""; }
+    toast("DVWA login preset filled — set DVWA security to Low in its UI, then Launch");
   };
   const t = $("#target");
   if (t) { t.focus(); t.onkeydown = (e) => { if (e.key === "Enter") launch(); };
@@ -361,10 +363,14 @@ async function launch() {
     const skip = ($("#skipTools").value || "").split(",").map((s) => s.trim()).filter(Boolean);
     const authRaw = $("#authHeader").value.trim(), auth = {};
     if (authRaw.includes(":")) { const i = authRaw.indexOf(":"); auth[authRaw.slice(0, i).trim()] = authRaw.slice(i + 1).trim(); }
-    // Logged-in scanning: build the WebAuth config from the login fields, if a login URL was given.
+    // Logged-in scanning: build the WebAuth config when the "Authenticated scan" toggle is on.
     let webAuth = null;
+    const authOn = $("#authOn") && $("#authOn").checked;
     const loginUrl = ($("#authLoginUrl") && $("#authLoginUrl").value || "").trim();
-    if (loginUrl) {
+    if (authOn && !loginUrl) {
+      throw new Error("Authenticated scan is on but the Login URL is empty — fill it (or click 'Fill DVWA preset'), or untick Authenticated scan.");
+    }
+    if (authOn && loginUrl) {
       const parseObj = (sel, label) => {
         const raw = ($(sel) && $(sel).value || "").trim(); if (!raw) return {};
         try { return JSON.parse(raw); } catch { throw new Error(`${label} must be valid JSON`); }
